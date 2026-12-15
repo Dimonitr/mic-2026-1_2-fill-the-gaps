@@ -52,27 +52,6 @@ select_best_ckpt() {
 }
 
 case "$MODE" in
-    smoke)
-        RUN_DIR="${PIPELINE_DIR}/runs/smoke_test"
-        SPLITS="${RUN_DIR}/splits.json"
-        echo "=== Running 2-epoch smoke test ==="
-        python -u train.py \
-            --smoke-test \
-            --out-dir "$RUN_DIR" \
-            --splits "$SPLITS" \
-            "$@"
-        CKPT="$(select_best_ckpt "$RUN_DIR")"
-        echo "=== Running smoke-test evaluation & visualization using: $CKPT ==="
-        python -u evaluate_and_visualize.py \
-            --checkpoint "$CKPT" \
-            --splits "$SPLITS" \
-            --out-dir "${RUN_DIR}/eval_smoke" \
-            --recipes "afm_scan,torn" \
-            --max-test-images 4 \
-            --num-samples 4 \
-            --sample-batch-size 4 \
-            --ode-steps 16
-        ;;
     train)
         RUN_DIR="${PIPELINE_DIR}/runs/restora_flow_v1"
         echo "=== Training Restora-Flow (train + online validation) ==="
@@ -121,7 +100,7 @@ case "$MODE" in
             "$@"
         ;;
     *)
-        echo "Unknown mode '$MODE'. Expected one of: all | smoke | train | eval"
+        echo "Unknown mode '$MODE'. Expected one of: all | train | eval"
         exit 1
         ;;
 esac

@@ -18,27 +18,51 @@ Self-contained Optimal-Transport Flow Matching + Restora-Flow mask-guided probab
 - `model.py`: `ScaledTimeUNet`, `EMA`, `compute_ot_cfm_loss`, and `RestoraFlowSampler`.
 - `train.py`: Training loop with AdamW + cosine warmup + AMP + EMA + periodic validation FM loss and validation inpainting checks.
 - `evaluate_and_visualize.py`: Test scarring via `scar.py`, `K`-sample Restora-Flow inference, official `evaluate.py` scoring, per-recipe breakdowns, and calibration/diversity/panel plots.
-- `train_restora_flow.sbatch`: Slurm submission script matching `../example_job.sbatch`.
+- `train_restora_flow.sbatch`: Slurm submission script for full-length jobs matching `../example_job.sbatch`.
 
-## Running on Slurm (Compute Nodes)
+## Interactive Testing on a Compute Node (CLI)
+
+Run directly in an interactive compute-node terminal session:
+
+```bash
+cd /gpfs/helios/projects/PerkinElmer/brightfield-to-fluorescence-translation/bf-to-fl-translation-pe/MIC_2026/restora_flow_1_2
+module load any/python/3.8.3-conda
+conda activate hackathon
+
+# 1. Fast 2-epoch smoke test (training + online validation)
+python -u train.py \
+    --smoke-test \
+    --out-dir runs/smoke_test \
+    --splits runs/smoke_test/splits.json
+
+# 2. Smoke-test evaluation & visualizations on 4 held-out test images
+python -u evaluate_and_visualize.py \
+    --checkpoint runs/smoke_test/checkpoints/best_val_psnr.pt \
+    --splits runs/smoke_test/splits.json \
+    --out-dir runs/smoke_test/eval_smoke \
+    --recipes afm_scan,torn \
+    --max-test-images 4 \
+    --num-samples 4 \
+    --sample-batch-size 4 \
+    --ode-steps 16
+```
+
+## Full-Length Jobs on Slurm (`sbatch`)
 
 ```bash
 cd /gpfs/helios/projects/PerkinElmer/brightfield-to-fluorescence-translation/bf-to-fl-translation-pe/MIC_2026/restora_flow_1_2
 
-# 1. Fast end-to-end smoke test (~2 epochs, 4 test images)
-sbatch train_restora_flow.sbatch smoke
-
-# 2. Full training + online validation + test evaluation + visualizations
+# 1. Full training + online validation + test evaluation + visualizations
 sbatch train_restora_flow.sbatch all
 
-# 3. Monitor job & logs
+# 2. Monitor job & logs
 squeue -u "$USER"
 tail -f out/restora_flow_1_2.<JOB_ID>.out
 
-# 4. Resume training from latest checkpoint
+# 3. Resume training from latest checkpoint
 sbatch train_restora_flow.sbatch train --resume runs/restora_flow_v1/checkpoints/latest.pt
 
-# 5. Re-run evaluation & visualization on an existing checkpoint (e.g. custom recipes or K=20)
+# 4. Re-run evaluation & visualization on an existing checkpoint (e.g. custom recipes or K=20)
 sbatch train_restora_flow.sbatch eval runs/restora_flow_v1/checkpoints/best_val_psnr.pt \
     --num-samples 20 --ode-steps 64 --recipes afm_scan,undersampled_2x,undersampled_4x,torn,detector_dust,pixel_dropouts,aborted_scan
 ```
