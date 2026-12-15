@@ -21,18 +21,19 @@ Self-contained Optimal-Transport Flow Matching + Restora-Flow mask-guided probab
 - `evaluate_and_visualize.py`: Test scarring via `scar.py`, `K`-sample Restora-Flow inference, official `evaluate.py` scoring, per-recipe breakdowns, and calibration/diversity/panel plots.
 - `train_restora_flow.sbatch`: Slurm submission script for full-length jobs matching `../example_job.sbatch`.
 
-## VRAM-Adaptive Batch Sizing (`--batch-size auto`)
+## VRAM-Adaptive Batch Sizing & High-Throughput GPU Mode
 
-`train.py` and `evaluate_and_visualize.py` automatically inspect `torch.cuda.get_device_properties()` and scale batch size, gradient accumulation, and sampling batch size to the GPU (calibrated to ~18.25 GB at `batch_size=16`):
+`train.py` and `evaluate_and_visualize.py` automatically inspect `torch.cuda.get_device_properties()` and scale batch size, stratified multi-timestep repeats (`--t-repeats`), and multi-image inference batching (`--max-infer-batch`) to the GPU, while using GPU-resident data/augmentations (`--gpu-cache`), `channels_last`, `bfloat16` AMP (with `fp32` ODE state), and optional `--compile`:
 
-| GPU VRAM Tier | Default (`--batch-size auto`) | With `--grad-checkpoint` |
+| GPU VRAM Tier | Default (`--batch-size auto --t-repeats auto`) | With `--grad-checkpoint` |
 |---|---|---|
-| `< 18 GB` (16 GB V100 `falcon3`) | `bs=8, grad_accum=2` (eff. 16), `sample_bs=8` | `bs=16, grad_accum=1`, `sample_bs=8` |
-| `18–28 GB` (24 GB GPU) | `bs=16, grad_accum=1`, `sample_bs=10` | `bs=24, grad_accum=1`, `sample_bs=10` |
-| `28–44 GB` (32 GB V100 / 40 GB A100) | `bs=24, grad_accum=1`, `sample_bs=16` | `bs=38, grad_accum=1`, `sample_bs=16` |
-| `>= 44 GB` (48 / 80 GB GPU) | `bs=32, grad_accum=1`, `sample_bs=16` | `bs=48, grad_accum=1`, `sample_bs=16` |
+| `< 18 GB` (16 GB V100 `falcon3`) | `bs=8, grad_accum=2, t_rep=1, max_infer_bs=16` | `bs=16, grad_accum=1, t_rep=1, max_infer_bs=16` |
+| `18–28 GB` (24 GB GPU) | `bs=16, t_rep=1, max_infer_bs=32` | `bs=24, t_rep=1, max_infer_bs=32` |
+| `28–44 GB` (32 GB V100 / 40 GB A100) | `bs=24, t_rep=1, max_infer_bs=64` | `bs=38, t_rep=2, max_infer_bs=64` |
+| `44–100 GB` (48 / 80 GB GPU) | `bs=32, t_rep=2, max_infer_bs=128` | `bs=48, t_rep=2, max_infer_bs=128` |
+| `>= 100 GB` (180 GB B200) | `bs=64, t_rep=4 (256 fwd), max_infer_bs=256` | `bs=64, t_rep=4 (256 fwd), max_infer_bs=256` |
 
-You can always override manually with `--batch-size N --grad-accum M --sample-batch-size S` or add `--grad-checkpoint`.
+You can always override manually with `--batch-size N --grad-accum M --t-repeats R --max-infer-batch B` or add `--compile`.
 
 ## Interactive Testing on a Compute Node (CLI)
 

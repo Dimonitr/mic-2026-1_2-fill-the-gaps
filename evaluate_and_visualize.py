@@ -9,6 +9,7 @@ import os
 import shutil
 import subprocess
 import sys
+import time
 from pathlib import Path
 from typing import Dict, List, Optional
 
@@ -27,6 +28,7 @@ from config import (
     STARTER_KIT_DIR,
     add_repo_paths,
     resolve_gpu_batch_config,
+    resolve_speed_config,
 )
 from data_utils import (
     build_25d_inference_tensors,
@@ -143,9 +145,12 @@ def run_probabilistic_inference(
     num_samples: int,
     ode_steps: int,
     correction_steps: int,
-    sample_batch_size: int,
+    max_infer_batch: int,
     base_seed: int,
     neighbor_mode: str = "clean",
+    use_amp: bool = True,
+    amp_dtype: Optional[torch.dtype] = None,
+    channels_last: bool = True,
 ) -> None:
     import evaluate as eval_kit
     import scar as scar_kit
@@ -171,96 +176,130 @@ def run_probabilistic_inference(
         for r in rows
     }
 
+    images_per_chunk = max(1, int(max_infer_batch) // max(1, int(num_samples)))
     saved_draws_per_recipe: Dict[str, int] = {}
+    if device.type == "cuda":
+        torch.cuda.reset_peak_memory_stats(device)
+    t_start = time.time()
+
     print(
         f"Running Restora-Flow inference on {len(rows)} scarred images "
         f"(stack_depth={stack_depth} [{stack_mode}], neighbor_mode={neighbor_mode}, "
-        f"K={num_samples}, ode_steps={ode_steps})..."
+        f"K={num_samples}, ode_steps={ode_steps}, C={correction_steps}, "
+        f"chunk_imgs={images_per_chunk}, max_infer_bs={max_infer_batch}, amp={use_amp})..."
     )
 
-    for idx, row in enumerate(rows):
-        out_name = row["output"]
-        stem = Path(out_name).stem
-        label = row.get("label", "unknown")
-        variant = row.get("variant", "0")
+    processed = 0
+    for chunk_start in range(0, len(rows), images_per_chunk):
+        chunk_rows = rows[chunk_start : chunk_start + images_per_chunk]
+        x_obs_list = []
+        keep_mask_list = []
+        chunk_meta = []
+        target_ch_val = 0
 
-        scarred_path = manifest_base / out_name
-        mask_path = manifest_base / row["mask"]
-        gt_path = _resolve_gt_path(row, manifest_base, clean_dir)
+        for local_idx, row in enumerate(chunk_rows):
+            idx = chunk_start + local_idx
+            out_name = row["output"]
+            stem = Path(out_name).stem
+            label = row.get("label", "unknown")
+            variant = row.get("variant", "0")
 
-        scarred_orig = scar_kit.read_image(scarred_path)
-        gt_orig = scar_kit.read_image(gt_path)
-        damaged_mask = eval_kit.load_mask(mask_path, to_grayscale_float(gt_orig).shape)
+            scarred_path = manifest_base / out_name
+            mask_path = manifest_base / row["mask"]
+            gt_path = _resolve_gt_path(row, manifest_base, clean_dir)
 
-        gray_scarred = to_grayscale_float(scarred_orig)
-        norm_scarred, lo, hi = normalize_to_model(gray_scarred, damaged_mask=damaged_mask)
+            scarred_orig = scar_kit.read_image(scarred_path)
+            gt_orig = scar_kit.read_image(gt_path)
+            damaged_mask = eval_kit.load_mask(mask_path, to_grayscale_float(gt_orig).shape)
 
-        stack_entry = neighbor_lookup.get(gt_path.resolve()) or neighbor_by_name.get(gt_path.name)
-        if stack_entry is None:
-            stack_paths, target_ch = [gt_path] * stack_depth, (stack_depth // 2 if stack_mode == "centered" else stack_depth - 1)
-        else:
-            stack_paths, target_ch = stack_entry
+            gray_scarred = to_grayscale_float(scarred_orig)
+            norm_scarred, lo, hi = normalize_to_model(gray_scarred, damaged_mask=damaged_mask)
 
-        norm_frames, damaged_masks = [], []
-        for c_idx, nb_path in enumerate(stack_paths):
-            if c_idx == target_ch:
-                norm_frames.append(norm_scarred)
-                damaged_masks.append(damaged_mask)
-            elif neighbor_mode == "scarred":
-                nb_row = manifest_by_key.get((nb_path.name, label, variant))
-                if nb_row is not None:
-                    nb_sc = to_grayscale_float(scar_kit.read_image(manifest_base / nb_row["output"]))
-                    nb_mask = eval_kit.load_mask(manifest_base / nb_row["mask"], nb_sc.shape)
-                    nb_norm, _, _ = normalize_to_model(nb_sc, damaged_mask=nb_mask)
-                else:
-                    nb_gt = scar_kit.read_image(nb_path)
-                    nb_gray = to_grayscale_float(nb_gt)
-                    nb_rng = np.random.default_rng(base_seed + idx * 31 + c_idx)
-                    nb_specs = scar_kit.random_specs(nb_rng, k=(1, 3))
-                    nb_mask = scar_kit.make_mask(nb_gray.shape, nb_specs, seed=int(nb_rng.integers(2**31)))
-                    nb_sc = to_grayscale_float(scar_kit.apply_scar(nb_gt, nb_mask, fill="black"))
-                    nb_norm, _, _ = normalize_to_model(nb_sc, damaged_mask=nb_mask)
-                norm_frames.append(nb_norm)
-                damaged_masks.append(nb_mask)
+            stack_entry = neighbor_lookup.get(gt_path.resolve()) or neighbor_by_name.get(gt_path.name)
+            if stack_entry is None:
+                stack_paths = [gt_path] * stack_depth
+                target_ch_val = (stack_depth // 2) if stack_mode == "centered" else (stack_depth - 1)
             else:
-                nb_gray = to_grayscale_float(scar_kit.read_image(nb_path))
-                nb_norm, _, _ = normalize_to_model(nb_gray, damaged_mask=None)
-                norm_frames.append(nb_norm)
-                damaged_masks.append(np.zeros(nb_gray.shape, dtype=bool))
+                stack_paths, target_ch_val = stack_entry
 
-        x_obs, keep_mask = build_25d_inference_tensors(norm_frames, damaged_masks, image_size)
+            norm_frames, damaged_masks = [], []
+            for c_idx, nb_path in enumerate(stack_paths):
+                if c_idx == target_ch_val:
+                    norm_frames.append(norm_scarred)
+                    damaged_masks.append(damaged_mask)
+                elif neighbor_mode == "scarred":
+                    nb_row = manifest_by_key.get((nb_path.name, label, variant))
+                    if nb_row is not None:
+                        nb_sc = to_grayscale_float(scar_kit.read_image(manifest_base / nb_row["output"]))
+                        nb_mask = eval_kit.load_mask(manifest_base / nb_row["mask"], nb_sc.shape)
+                        nb_norm, _, _ = normalize_to_model(nb_sc, damaged_mask=nb_mask)
+                    else:
+                        nb_gt = scar_kit.read_image(nb_path)
+                        nb_gray = to_grayscale_float(nb_gt)
+                        nb_rng = np.random.default_rng(base_seed + idx * 31 + c_idx)
+                        nb_specs = scar_kit.random_specs(nb_rng, k=(1, 3))
+                        nb_mask = scar_kit.make_mask(nb_gray.shape, nb_specs, seed=int(nb_rng.integers(2**31)))
+                        nb_sc = to_grayscale_float(scar_kit.apply_scar(nb_gt, nb_mask, fill="black"))
+                        nb_norm, _, _ = normalize_to_model(nb_sc, damaged_mask=nb_mask)
+                    norm_frames.append(nb_norm)
+                    damaged_masks.append(nb_mask)
+                else:
+                    nb_gray = to_grayscale_float(scar_kit.read_image(nb_path))
+                    nb_norm, _, _ = normalize_to_model(nb_gray, damaged_mask=None)
+                    norm_frames.append(nb_norm)
+                    damaged_masks.append(np.zeros(nb_gray.shape, dtype=bool))
 
-        samples_model = RestoraFlowSampler.sample_inpaint_batch(
+            x_obs, keep_mask = build_25d_inference_tensors(norm_frames, damaged_masks, image_size)
+            x_obs_list.append(x_obs)
+            keep_mask_list.append(keep_mask)
+            chunk_meta.append((out_name, stem, label, gt_path, scarred_orig, damaged_mask, lo, hi))
+
+        x_obs_batch = torch.cat(x_obs_list, dim=0).to(device)
+        keep_mask_batch = torch.cat(keep_mask_list, dim=0).to(device)
+
+        all_samples = RestoraFlowSampler.sample_inpaint_multi_image(
             model,
-            x_obs.to(device),
-            keep_mask.to(device),
+            x_obs_batch,
+            keep_mask_batch,
             ode_steps=ode_steps,
             correction_steps=correction_steps,
             num_samples=num_samples,
-            sample_batch_size=sample_batch_size,
-            seed=base_seed + idx * 1000,
+            max_batch_size=max_infer_batch,
+            seed=base_seed + chunk_start * 1000,
             clip_x1=clip_x1,
-            target_ch=target_ch,
+            target_ch=target_ch_val,
+            use_amp=use_amp,
+            amp_dtype=amp_dtype,
+            channels_last=channels_last,
         ).numpy()
 
-        recon_native, std_native, samples_native = map_samples_to_native(
-            samples_model, scarred_orig, damaged_mask, lo, hi
-        )
+        for m_idx, (out_name, stem, label, gt_path, scarred_orig, damaged_mask, lo, hi) in enumerate(chunk_meta):
+            recon_native, std_native, samples_native = map_samples_to_native(
+                all_samples[m_idx], scarred_orig, damaged_mask, lo, hi
+            )
 
-        tmeta = scar_kit.read_tiff_meta(gt_path) if gt_path.suffix.lower() in (".tif", ".tiff") else {}
-        scar_kit.write_image(recon_dir / out_name, recon_native, tiff_meta=tmeta, verify=True)
-        tifffile.imwrite(unc_dir / f"{stem}.tif", std_native.astype(np.float32))
+            tmeta = scar_kit.read_tiff_meta(gt_path) if gt_path.suffix.lower() in (".tif", ".tiff") else {}
+            scar_kit.write_image(recon_dir / out_name, recon_native, tiff_meta=tmeta, verify=True)
+            tifffile.imwrite(unc_dir / f"{stem}.tif", std_native.astype(np.float32))
 
-        # Save first 4 stochastic realizations for sample diversity plots (up to 4 images per recipe)
-        if saved_draws_per_recipe.get(label, 0) < 4:
-            np.save(draws_dir / f"{stem}.npy", samples_native[:4].astype(np.float32))
-            saved_draws_per_recipe[label] = saved_draws_per_recipe.get(label, 0) + 1
-        else:
-            # Save at least sample 0 for single-sample comparison panel
-            np.save(draws_dir / f"{stem}__s0.npy", samples_native[:1].astype(np.float32))
+            if saved_draws_per_recipe.get(label, 0) < 4:
+                np.save(draws_dir / f"{stem}.npy", samples_native[:4].astype(np.float32))
+                saved_draws_per_recipe[label] = saved_draws_per_recipe.get(label, 0) + 1
+            else:
+                np.save(draws_dir / f"{stem}__s0.npy", samples_native[:1].astype(np.float32))
 
-        if (idx + 1) % 20 == 0 or (idx + 1) == len(rows):
-            print(f"  [{idx + 1}/{len(rows)}] {out_name}", flush=True)
+            processed += 1
+            if processed % 20 == 0 or processed == len(rows):
+                print(f"  [{processed}/{len(rows)}] {out_name}", flush=True)
+
+    elapsed = time.time() - t_start
+    rate = len(rows) / max(elapsed, 1e-6)
+    vram_msg = (
+        f" | peak_VRAM={torch.cuda.max_memory_allocated(device) / (1024 ** 3):.2f}GB"
+        if device.type == "cuda"
+        else ""
+    )
+    print(f"Inference finished in {elapsed:.1f}s ({rate:.2f} img/s){vram_msg}", flush=True)
 
 
 def run_official_evaluation(
@@ -388,10 +427,21 @@ def plot_unconditional_samples(
     out_path: Path,
     stack_depth: int = 1,
     stack_mode: str = "centered",
+    use_amp: bool = True,
+    amp_dtype: Optional[torch.dtype] = None,
+    channels_last: bool = True,
     seed: int = 777,
 ) -> None:
     samples = RestoraFlowSampler.sample_unconditional(
-        model, n_samples=16, image_size=image_size, device=device, ode_steps=ode_steps, seed=seed
+        model,
+        n_samples=16,
+        image_size=image_size,
+        device=device,
+        ode_steps=ode_steps,
+        seed=seed,
+        use_amp=use_amp,
+        amp_dtype=amp_dtype,
+        channels_last=channels_last,
     ).cpu().numpy()
     target_ch = (stack_depth // 2) if stack_mode == "centered" else (stack_depth - 1)
     target_ch = min(max(0, target_ch), samples.shape[1] - 1)
@@ -672,7 +722,13 @@ def parse_args() -> argparse.Namespace:
     ap.add_argument("--num-samples", type=int, default=10, help="K stochastic samples per scarred image")
     ap.add_argument("--ode-steps", type=int, default=64, help="Restora-Flow ODE steps")
     ap.add_argument("--correction-steps", type=int, default=1, help="Restora-Flow correction jumps")
-    ap.add_argument("--sample-batch-size", default="auto", help="Batch size for parallel K sampling or 'auto'")
+    ap.add_argument("--sample-batch-size", default="auto", help="Legacy per-image K batch size or 'auto'")
+    ap.add_argument("--max-infer-batch", default="auto", help="Total (images*K) GPU trajectory batch size or 'auto'")
+    ap.add_argument("--amp", dest="amp", action="store_true", default=True)
+    ap.add_argument("--no-amp", dest="amp", action="store_false")
+    ap.add_argument("--channels-last", dest="channels_last", action="store_true", default=True)
+    ap.add_argument("--no-channels-last", dest="channels_last", action="store_false")
+    ap.add_argument("--compile", action="store_true", help="Compile UNet with torch.compile for faster inference")
     ap.add_argument("--max-test-images", type=int, default=None, help="Optional cap on held-out test images")
     ap.add_argument("--metrics-history", default=None, help="Optional metrics_history.csv for training curves")
     ap.add_argument("--use-raw-weights", action="store_true", help="Use raw model weights instead of EMA")
@@ -695,15 +751,42 @@ def main() -> None:
     vis_dir.mkdir(parents=True, exist_ok=True)
 
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+    if device.type == "cuda":
+        torch.backends.cudnn.benchmark = True
+        torch.backends.cuda.matmul.allow_tf32 = True
+        torch.backends.cudnn.allow_tf32 = True
+        if hasattr(torch, "set_float32_matmul_precision"):
+            torch.set_float32_matmul_precision("high")
+        torch.cuda.empty_cache()
+
     _, _, resolved_sbs, gpu_info = resolve_gpu_batch_config(
         device=device,
         batch_size="auto",
         sample_batch_size=args.sample_batch_size,
     )
-    sample_batch_size = min(resolved_sbs, max(1, args.num_samples))
-    if device.type == "cuda":
-        torch.cuda.empty_cache()
-    print(f"Device: {device} [{gpu_info}] | sample_batch_size={sample_batch_size}")
+    _, resolved_mib = resolve_speed_config(
+        device=device,
+        t_repeats="auto",
+        max_infer_batch=args.max_infer_batch,
+    )
+    # Honor explicit --sample-batch-size if caller lowered/raised it while leaving --max-infer-batch auto
+    if str(args.sample_batch_size).strip().lower() != "auto" and str(args.max_infer_batch).strip().lower() == "auto":
+        max_infer_batch = resolved_sbs
+    else:
+        max_infer_batch = resolved_mib
+
+    use_amp = bool(args.amp and device.type == "cuda")
+    amp_dtype = (
+        torch.bfloat16
+        if (use_amp and torch.cuda.is_bf16_supported())
+        else torch.float16
+    )
+    use_cl = bool(args.channels_last and device.type == "cuda")
+
+    print(
+        f"Device: {device} [{gpu_info}] | max_infer_batch={max_infer_batch} | "
+        f"amp={use_amp} ({amp_dtype if use_amp else 'fp32'}) | channels_last={use_cl} | compile={args.compile}"
+    )
     recipes = [r.strip() for r in args.recipes.split(",") if r.strip()]
 
     with open(args.splits, "r", encoding="utf-8") as fh:
@@ -720,6 +803,13 @@ def main() -> None:
 
     if not args.skip_inference:
         model, cfg = load_trained_model(ckpt_path, device, use_ema=not args.use_raw_weights)
+        if use_cl:
+            model = model.to(memory_format=torch.channels_last)
+        if args.compile and device.type == "cuda" and hasattr(torch, "compile"):
+            try:
+                model = torch.compile(model, mode="default")
+            except Exception as exc:
+                print(f"[warn] torch.compile failed ({exc}); using eager execution.")
         stage_test_images(test_paths, clean_dir)
         manifest_path = run_test_scarring(
             clean_dir,
@@ -746,9 +836,12 @@ def main() -> None:
             num_samples=args.num_samples,
             ode_steps=args.ode_steps,
             correction_steps=args.correction_steps,
-            sample_batch_size=sample_batch_size,
+            max_infer_batch=max_infer_batch,
             base_seed=args.scar_seed + 50_000,
             neighbor_mode=args.neighbor_mode,
+            use_amp=use_amp,
+            amp_dtype=amp_dtype,
+            channels_last=use_cl,
         )
     else:
         if not manifest_path.exists():
@@ -775,6 +868,9 @@ def main() -> None:
             out_path=vis_dir / "unconditional_samples.png",
             stack_depth=int(cfg.get("stack_depth", cfg.get("in_channels", 1))),
             stack_mode=str(cfg.get("stack_mode", "centered")),
+            use_amp=use_amp,
+            amp_dtype=amp_dtype,
+            channels_last=use_cl,
         )
 
     plot_metrics_by_recipe(df, vis_dir / "metrics_by_recipe.png")

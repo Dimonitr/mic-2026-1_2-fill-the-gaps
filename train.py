@@ -19,8 +19,9 @@ import numpy as np
 import torch
 from torch.utils.data import DataLoader
 
-from config import TrainConfig, add_repo_paths, resolve_gpu_batch_config
+from config import TrainConfig, add_repo_paths, resolve_gpu_batch_config, resolve_speed_config
 from data_utils import (
+    GPUMicroscopyLoader,
     MicroscopyCleanDataset,
     build_25d_inference_tensors,
     build_neighbor_lookup,
@@ -96,30 +97,37 @@ def save_checkpoint(
 @torch.no_grad()
 def evaluate_val_fm_loss(
     ema_model: torch.nn.Module,
-    val_loader: DataLoader,
+    val_loader,
     device: torch.device,
     num_draws: int = 4,
     seed: int = 1234,
+    use_amp: bool = True,
+    amp_dtype: torch.dtype = torch.bfloat16,
+    channels_last: bool = True,
 ) -> float:
     ema_model.eval()
     total_loss = 0.0
     total_items = 0
     gen = torch.Generator(device="cpu")
     gen.manual_seed(seed)
+    use_cl = bool(channels_last and device.type == "cuda")
 
-    for draw in range(num_draws):
+    for _draw in range(num_draws):
         for x1 in val_loader:
             bs = x1.shape[0]
-            noise = torch.randn(x1.shape, generator=gen, dtype=x1.dtype)
-            t = torch.rand((bs,), generator=gen, dtype=x1.dtype)
+            noise = torch.randn(x1.shape, generator=gen, dtype=torch.float32)
+            t = torch.rand((bs,), generator=gen, dtype=torch.float32)
             x1_dev = x1.to(device, non_blocking=True)
-            loss = compute_ot_cfm_loss(
-                ema_model,
-                x1_dev,
-                use_ot=False,
-                noise=noise,
-                t=t,
-            )
+            with make_autocast(device, use_amp, amp_dtype):
+                loss = compute_ot_cfm_loss(
+                    ema_model,
+                    x1_dev,
+                    use_ot=False,
+                    noise=noise,
+                    t=t,
+                    t_repeats=1,
+                    channels_last=use_cl,
+                )
             total_loss += float(loss.item()) * bs
             total_items += bs
     return total_loss / max(1, total_items)
@@ -135,6 +143,9 @@ def save_unconditional_grid(
     epoch: int,
     stack_depth: int = 1,
     stack_mode: str = "centered",
+    use_amp: bool = True,
+    amp_dtype: torch.dtype = torch.bfloat16,
+    channels_last: bool = True,
     seed: int = 999,
 ) -> None:
     samples = RestoraFlowSampler.sample_unconditional(
@@ -144,6 +155,9 @@ def save_unconditional_grid(
         device=device,
         ode_steps=ode_steps,
         seed=seed,
+        use_amp=use_amp,
+        amp_dtype=amp_dtype,
+        channels_last=channels_last,
     ).cpu().numpy()
 
     target_ch = (stack_depth // 2) if stack_mode == "centered" else (stack_depth - 1)
@@ -184,6 +198,7 @@ def run_inpainting_validation(
     device: torch.device,
     epoch: int,
     vis_path: Path,
+    amp_dtype: torch.dtype = torch.bfloat16,
 ) -> Dict[str, float]:
     import evaluate as eval_kit
     import scar as scar_kit
@@ -197,8 +212,10 @@ def run_inpainting_validation(
     ]
     neighbor_lookup = build_neighbor_lookup(val_paths, cfg.stack_depth, cfg.stack_mode)
 
-    metrics_list: List[Dict[str, float]] = []
-    vis_rows = []
+    prepared = []
+    x_obs_list = []
+    keep_mask_list = []
+    target_ch_val = 0
 
     for idx, p_str in enumerate(subset):
         p_res = Path(p_str).resolve()
@@ -211,10 +228,10 @@ def run_inpainting_validation(
         gray_scarred = to_grayscale_float(scarred_orig)
         norm_scarred, lo, hi = normalize_to_model(gray_scarred, damaged_mask=damaged_mask)
 
-        stack_paths, target_ch = neighbor_lookup[p_res]
+        stack_paths, target_ch_val = neighbor_lookup[p_res]
         norm_frames, damaged_masks = [], []
         for c_idx, nb_path in enumerate(stack_paths):
-            if c_idx == target_ch:
+            if c_idx == target_ch_val:
                 norm_frames.append(norm_scarred)
                 damaged_masks.append(damaged_mask)
             else:
@@ -224,22 +241,34 @@ def run_inpainting_validation(
                 damaged_masks.append(np.zeros(nb_gray.shape, dtype=bool))
 
         x_obs, keep_mask = build_25d_inference_tensors(norm_frames, damaged_masks, cfg.image_size)
+        x_obs_list.append(x_obs)
+        keep_mask_list.append(keep_mask)
+        prepared.append((p_str, gt_orig, gray_gt, scarred_orig, gray_scarred, damaged_mask, lo, hi))
 
-        samples_model = RestoraFlowSampler.sample_inpaint_batch(
-            ema_model,
-            x_obs.to(device),
-            keep_mask.to(device),
-            ode_steps=cfg.ode_steps,
-            correction_steps=cfg.correction_steps,
-            num_samples=cfg.val_inpaint_samples,
-            sample_batch_size=min(cfg.sample_batch_size, cfg.val_inpaint_samples),
-            seed=20_000 + idx,
-            clip_x1=cfg.clip_x1,
-            target_ch=target_ch,
-        ).numpy()
+    x_obs_batch = torch.cat(x_obs_list, dim=0).to(device)
+    keep_mask_batch = torch.cat(keep_mask_list, dim=0).to(device)
 
+    all_samples = RestoraFlowSampler.sample_inpaint_multi_image(
+        ema_model,
+        x_obs_batch,
+        keep_mask_batch,
+        ode_steps=cfg.ode_steps,
+        correction_steps=cfg.correction_steps,
+        num_samples=cfg.val_inpaint_samples,
+        max_batch_size=cfg.max_infer_batch,
+        seed=20_000 + epoch,
+        clip_x1=cfg.clip_x1,
+        target_ch=target_ch_val,
+        use_amp=cfg.amp,
+        amp_dtype=amp_dtype,
+        channels_last=cfg.channels_last,
+    ).numpy()  # (M, K, H, W)
+
+    metrics_list: List[Dict[str, float]] = []
+    vis_rows = []
+    for idx, (p_str, gt_orig, gray_gt, scarred_orig, gray_scarred, damaged_mask, lo, hi) in enumerate(prepared):
         recon_native, std_native, _ = map_samples_to_native(
-            samples_model, scarred_orig, damaged_mask, lo, hi
+            all_samples[idx], scarred_orig, damaged_mask, lo, hi
         )
         m = eval_kit.compute_metrics(gt_orig, recon_native, mask=damaged_mask, uncertainty=std_native)
         metrics_list.append(m)
@@ -321,8 +350,15 @@ def parse_args() -> argparse.Namespace:
     ap.add_argument("--epochs", type=int, default=d.epochs)
     ap.add_argument("--batch-size", default="auto", help="Batch size or 'auto' (scales to GPU VRAM)")
     ap.add_argument("--grad-accum", type=int, default=None, help="Gradient accumulation steps (auto when batch-size=auto)")
+    ap.add_argument("--t-repeats", default="auto", help="Stratified timestep repeats per OT batch or 'auto'")
     ap.add_argument("--sample-batch-size", default="auto", help="Validation/eval sampling batch size or 'auto'")
+    ap.add_argument("--max-infer-batch", default="auto", help="Max (images*samples) trajectory batch size or 'auto'")
     ap.add_argument("--grad-checkpoint", action="store_true", help="Enable AMP-safe activation checkpointing")
+    ap.add_argument("--gpu-cache", dest="gpu_cache", action="store_true", default=d.gpu_cache)
+    ap.add_argument("--no-gpu-cache", dest="gpu_cache", action="store_false")
+    ap.add_argument("--channels-last", dest="channels_last", action="store_true", default=d.channels_last)
+    ap.add_argument("--no-channels-last", dest="channels_last", action="store_false")
+    ap.add_argument("--compile", action="store_true", help="Compile UNet with torch.compile for faster throughput")
     ap.add_argument("--lr", type=float, default=d.lr)
     ap.add_argument("--weight-decay", type=float, default=d.weight_decay)
     ap.add_argument("--warmup-epochs", type=int, default=d.warmup_epochs)
@@ -359,11 +395,24 @@ def parse_args() -> argparse.Namespace:
 def main() -> None:
     args = parse_args()
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+    if device.type == "cuda":
+        torch.backends.cudnn.benchmark = True
+        torch.backends.cuda.matmul.allow_tf32 = True
+        torch.backends.cudnn.allow_tf32 = True
+        if hasattr(torch, "set_float32_matmul_precision"):
+            torch.set_float32_matmul_precision("high")
+
     resolved_bs, resolved_accum, resolved_sbs, gpu_info = resolve_gpu_batch_config(
         device=device,
         batch_size=args.batch_size,
         grad_accum=args.grad_accum,
         sample_batch_size=args.sample_batch_size,
+        grad_checkpoint=args.grad_checkpoint,
+    )
+    resolved_tr, resolved_mib = resolve_speed_config(
+        device=device,
+        t_repeats=args.t_repeats,
+        max_infer_batch=args.max_infer_batch,
         grad_checkpoint=args.grad_checkpoint,
     )
 
@@ -385,6 +434,10 @@ def main() -> None:
         batch_size=resolved_bs,
         grad_accum=resolved_accum,
         grad_checkpoint=args.grad_checkpoint,
+        t_repeats=resolved_tr,
+        gpu_cache=bool(args.gpu_cache and device.type == "cuda"),
+        channels_last=bool(args.channels_last and device.type == "cuda"),
+        compile_model=bool(args.compile and device.type == "cuda"),
         lr=args.lr,
         weight_decay=args.weight_decay,
         warmup_epochs=args.warmup_epochs,
@@ -407,6 +460,7 @@ def main() -> None:
         ode_steps=args.ode_steps,
         correction_steps=args.correction_steps,
         sample_batch_size=resolved_sbs,
+        max_infer_batch=resolved_mib,
         amp=args.amp,
         num_workers=args.num_workers,
         seed=args.seed,
@@ -449,60 +503,98 @@ def main() -> None:
     train_paths = splits_data["splits"]["train"]
     val_paths = splits_data["splits"]["val"]
 
-    train_ds = MicroscopyCleanDataset(
-        train_paths,
-        image_size=cfg.image_size,
-        train=True,
-        preload=cfg.preload_data,
-        use_crop_aug=cfg.use_crop_aug,
-        stack_depth=cfg.stack_depth,
-        stack_mode=cfg.stack_mode,
-    )
-    val_ds = MicroscopyCleanDataset(
-        val_paths,
-        image_size=cfg.image_size,
-        train=False,
-        preload=cfg.preload_data,
-        use_crop_aug=False,
-        stack_depth=cfg.stack_depth,
-        stack_mode=cfg.stack_mode,
-    )
+    if cfg.gpu_cache and device.type == "cuda":
+        train_loader = GPUMicroscopyLoader(
+            train_paths,
+            device=device,
+            batch_size=cfg.batch_size,
+            image_size=cfg.image_size,
+            train=True,
+            drop_last=len(train_paths) >= cfg.batch_size,
+            use_crop_aug=cfg.use_crop_aug,
+            stack_depth=cfg.stack_depth,
+            stack_mode=cfg.stack_mode,
+        )
+        val_loader = GPUMicroscopyLoader(
+            val_paths,
+            device=device,
+            batch_size=cfg.batch_size,
+            image_size=cfg.image_size,
+            train=False,
+            drop_last=False,
+            use_crop_aug=False,
+            stack_depth=cfg.stack_depth,
+            stack_mode=cfg.stack_mode,
+        )
+    else:
+        train_ds = MicroscopyCleanDataset(
+            train_paths,
+            image_size=cfg.image_size,
+            train=True,
+            preload=cfg.preload_data,
+            use_crop_aug=cfg.use_crop_aug,
+            stack_depth=cfg.stack_depth,
+            stack_mode=cfg.stack_mode,
+        )
+        val_ds = MicroscopyCleanDataset(
+            val_paths,
+            image_size=cfg.image_size,
+            train=False,
+            preload=cfg.preload_data,
+            use_crop_aug=False,
+            stack_depth=cfg.stack_depth,
+            stack_mode=cfg.stack_mode,
+        )
 
-    pin = device.type == "cuda"
-    train_loader = DataLoader(
-        train_ds,
-        batch_size=min(cfg.batch_size, len(train_ds)),
-        shuffle=True,
-        num_workers=cfg.num_workers,
-        pin_memory=pin,
-        drop_last=len(train_ds) >= cfg.batch_size,
-    )
-    val_loader = DataLoader(
-        val_ds,
-        batch_size=min(cfg.batch_size, len(val_ds)),
-        shuffle=False,
-        num_workers=cfg.num_workers,
-        pin_memory=pin,
-        drop_last=False,
-    )
+        pin = device.type == "cuda"
+        train_loader = DataLoader(
+            train_ds,
+            batch_size=min(cfg.batch_size, len(train_ds)),
+            shuffle=True,
+            num_workers=cfg.num_workers,
+            pin_memory=pin,
+            drop_last=len(train_ds) >= cfg.batch_size,
+        )
+        val_loader = DataLoader(
+            val_ds,
+            batch_size=min(cfg.batch_size, len(val_ds)),
+            shuffle=False,
+            num_workers=cfg.num_workers,
+            pin_memory=pin,
+            drop_last=False,
+        )
 
-    model = build_model_from_config(cfg.to_dict(), device)
-    ema_model = build_model_from_config(cfg.to_dict(), device)
-    ema_model.eval()
-    ema = EMA(model, decay=cfg.ema_decay)
+    raw_model = build_model_from_config(cfg.to_dict(), device)
+    raw_ema_model = build_model_from_config(cfg.to_dict(), device)
+    if cfg.channels_last and device.type == "cuda":
+        raw_model = raw_model.to(memory_format=torch.channels_last)
+        raw_ema_model = raw_ema_model.to(memory_format=torch.channels_last)
+    raw_ema_model.eval()
+    ema = EMA(raw_model, decay=cfg.ema_decay)
 
-    n_params = sum(p.numel() for p in model.parameters())
+    train_model = raw_model
+    infer_model = raw_ema_model
+    if cfg.compile_model and device.type == "cuda" and hasattr(torch, "compile"):
+        try:
+            train_model = torch.compile(raw_model, mode="default")
+            infer_model = torch.compile(raw_ema_model, mode="default")
+        except Exception as exc:
+            print(f"[warn] torch.compile failed ({exc}); using eager execution.")
+            cfg.compile_model = False
+
+    n_params = sum(p.numel() for p in raw_model.parameters())
     eff_bs = cfg.batch_size * cfg.grad_accum
     print(
         f"Device: {device} [{gpu_info}] | Params: {n_params:,} | "
         f"stack_depth={cfg.stack_depth} ({cfg.stack_mode}) | "
-        f"batch_size={cfg.batch_size}, grad_accum={cfg.grad_accum} (effective={eff_bs}), "
-        f"sample_bs={cfg.sample_batch_size}, grad_ckpt={cfg.grad_checkpoint} | "
-        f"Train batches/epoch: {len(train_loader)}"
+        f"bs={cfg.batch_size} x t_rep={cfg.t_repeats} (fwd={cfg.batch_size * cfg.t_repeats}), "
+        f"grad_accum={cfg.grad_accum} (eff_bs={eff_bs}), max_infer_bs={cfg.max_infer_batch}, "
+        f"gpu_cache={cfg.gpu_cache}, cl={cfg.channels_last}, compile={cfg.compile_model}, "
+        f"grad_ckpt={cfg.grad_checkpoint} | Train batches/epoch: {len(train_loader)}"
     )
 
     optimizer = torch.optim.AdamW(
-        model.parameters(), lr=cfg.lr, weight_decay=cfg.weight_decay
+        raw_model.parameters(), lr=cfg.lr, weight_decay=cfg.weight_decay
     )
     scheduler = torch.optim.lr_scheduler.LambdaLR(
         optimizer, lr_lambda=lambda ep: lr_lambda(ep, cfg.epochs, cfg.warmup_epochs)
@@ -523,7 +615,7 @@ def main() -> None:
 
     if args.resume:
         ckpt = torch.load(args.resume, map_location=device)
-        model.load_state_dict(ckpt["model"])
+        raw_model.load_state_dict(ckpt["model"])
         ema.load_state_dict(ckpt["ema"], device)
         optimizer.load_state_dict(ckpt["optimizer"])
         if ckpt.get("scaler") is not None and scaler is not None:
@@ -562,7 +654,7 @@ def main() -> None:
 
     for epoch in range(start_epoch, cfg.epochs + 1):
         t0 = time.time()
-        model.train()
+        raw_model.train()
         running_loss = 0.0
         running_items = 0
         optimizer.zero_grad(set_to_none=True)
@@ -573,7 +665,13 @@ def main() -> None:
             window_len = min(accum_steps, n_train_batches - window_start)
 
             with make_autocast(device, use_amp, amp_dtype):
-                loss = compute_ot_cfm_loss(model, x1, use_ot=cfg.use_ot)
+                loss = compute_ot_cfm_loss(
+                    train_model,
+                    x1,
+                    use_ot=cfg.use_ot,
+                    t_repeats=cfg.t_repeats,
+                    channels_last=cfg.channels_last,
+                )
                 scaled_loss = loss / float(window_len)
 
             if scaler.is_enabled():
@@ -587,15 +685,15 @@ def main() -> None:
             if is_step_boundary:
                 if scaler.is_enabled():
                     scaler.unscale_(optimizer)
-                    torch.nn.utils.clip_grad_norm_(model.parameters(), cfg.grad_clip)
+                    torch.nn.utils.clip_grad_norm_(raw_model.parameters(), cfg.grad_clip)
                     scaler.step(optimizer)
                     scaler.update()
                 else:
-                    torch.nn.utils.clip_grad_norm_(model.parameters(), cfg.grad_clip)
+                    torch.nn.utils.clip_grad_norm_(raw_model.parameters(), cfg.grad_clip)
                     optimizer.step()
 
                 optimizer.zero_grad(set_to_none=True)
-                ema.update(model)
+                ema.update(raw_model)
                 global_step += 1
 
             bs = x1.shape[0]
@@ -619,22 +717,29 @@ def main() -> None:
         if is_val_epoch or is_inpaint_epoch:
             if device.type == "cuda":
                 torch.cuda.empty_cache()
-            ema.copy_to(ema_model)
+            ema.copy_to(raw_ema_model)
 
         if is_val_epoch:
             val_loss = evaluate_val_fm_loss(
-                ema_model, val_loader, device, num_draws=cfg.val_fm_draws, seed=cfg.seed + 100
+                infer_model,
+                val_loader,
+                device,
+                num_draws=cfg.val_fm_draws,
+                seed=cfg.seed + 100,
+                use_amp=use_amp,
+                amp_dtype=amp_dtype,
+                channels_last=cfg.channels_last,
             )
             row["val_fm_loss"] = round(val_loss, 6)
             if val_loss < best_val_loss:
                 best_val_loss = val_loss
                 save_checkpoint(
                     ckpt_dir / "best_val_loss.pt",
-                    model, ema, optimizer, scaler, epoch, global_step,
+                    raw_model, ema, optimizer, scaler, epoch, global_step,
                     best_val_loss, best_val_psnr, cfg.to_dict(),
                 )
             save_unconditional_grid(
-                ema_model,
+                infer_model,
                 val_samples_dir / f"uncond_ep{epoch:04d}.png",
                 cfg.image_size,
                 device,
@@ -642,16 +747,20 @@ def main() -> None:
                 epoch=epoch,
                 stack_depth=cfg.stack_depth,
                 stack_mode=cfg.stack_mode,
+                use_amp=use_amp,
+                amp_dtype=amp_dtype,
+                channels_last=cfg.channels_last,
             )
 
         if is_inpaint_epoch:
             inp_metrics = run_inpainting_validation(
-                ema_model,
+                infer_model,
                 val_paths,
                 cfg,
                 device,
                 epoch,
                 val_samples_dir / f"inpaint_ep{epoch:04d}.png",
+                amp_dtype=amp_dtype,
             )
             for k, v in inp_metrics.items():
                 row[k] = round(v, 5) if np.isfinite(v) else ""
@@ -660,7 +769,7 @@ def main() -> None:
                 best_val_psnr = val_psnr
                 save_checkpoint(
                     ckpt_dir / "best_val_psnr.pt",
-                    model, ema, optimizer, scaler, epoch, global_step,
+                    raw_model, ema, optimizer, scaler, epoch, global_step,
                     best_val_loss, best_val_psnr, cfg.to_dict(),
                 )
 
@@ -685,13 +794,13 @@ def main() -> None:
         if (epoch % cfg.save_every == 0) or (epoch == cfg.epochs):
             save_checkpoint(
                 ckpt_dir / "latest.pt",
-                model, ema, optimizer, scaler, epoch, global_step,
+                raw_model, ema, optimizer, scaler, epoch, global_step,
                 best_val_loss, best_val_psnr, cfg.to_dict(),
             )
 
     save_checkpoint(
         ckpt_dir / "final.pt",
-        model, ema, optimizer, scaler, cfg.epochs, global_step,
+        raw_model, ema, optimizer, scaler, cfg.epochs, global_step,
         best_val_loss, best_val_psnr, cfg.to_dict(),
     )
     print(f"Training complete. Best val FM loss={best_val_loss:.5f}, best val PSNR={best_val_psnr:.2f}")

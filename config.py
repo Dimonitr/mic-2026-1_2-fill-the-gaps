@@ -78,6 +78,10 @@ class TrainConfig:
     batch_size: int = 16
     grad_accum: int = 1
     grad_checkpoint: bool = False
+    t_repeats: int = 1
+    gpu_cache: bool = True
+    channels_last: bool = True
+    compile_model: bool = False
     epochs: int = 1200
     lr: float = 1e-4
     weight_decay: float = 1e-4
@@ -102,6 +106,7 @@ class TrainConfig:
     correction_steps: int = 1
     num_samples: int = 10
     sample_batch_size: int = 10
+    max_infer_batch: int = 16
     clip_x1: float = 1.5
     test_recipes: List[str] = field(default_factory=lambda: list(DEFAULT_TEST_RECIPES))
 
@@ -121,7 +126,9 @@ def select_vram_tier(total_gb: float, grad_checkpoint: bool = False) -> Tuple[in
             return 16, 1, 10
         if total_gb < 44.0:
             return 24, 1, 16
-        return 32, 1, 16
+        if total_gb < 100.0:
+            return 32, 1, 16
+        return 64, 1, 16
 
     if total_gb < 18.0:
         return 16, 1, 8
@@ -129,7 +136,52 @@ def select_vram_tier(total_gb: float, grad_checkpoint: bool = False) -> Tuple[in
         return 24, 1, 10
     if total_gb < 44.0:
         return 38, 1, 16
-    return 48, 1, 16
+    if total_gb < 100.0:
+        return 48, 1, 16
+    return 64, 1, 16
+
+
+def select_vram_speed_defaults(total_gb: float, grad_checkpoint: bool = False) -> Tuple[int, int]:
+    """
+    Choose (t_repeats, max_infer_batch) to trade surplus GPU VRAM for faster
+    training convergence and multi-image batched inference.
+    """
+    if total_gb < 18.0:
+        return 1, 16
+    if total_gb < 28.0:
+        return 1, 32
+    if total_gb < 44.0:
+        return (2 if grad_checkpoint else 1), 64
+    if total_gb < 100.0:
+        return 2, 128
+    return 4, 256
+
+
+def resolve_speed_config(
+    device,
+    t_repeats: Union[str, int] = "auto",
+    max_infer_batch: Union[str, int] = "auto",
+    grad_checkpoint: bool = False,
+) -> Tuple[int, int]:
+    """Resolve 'auto' t_repeats and max_infer_batch based on GPU VRAM."""
+    is_auto_tr = isinstance(t_repeats, str) and t_repeats.strip().lower() == "auto"
+    is_auto_mib = isinstance(max_infer_batch, str) and max_infer_batch.strip().lower() == "auto"
+
+    if getattr(device, "type", "cpu") != "cuda":
+        auto_tr, auto_mib = 1, 8
+    else:
+        import torch
+
+        total_gb = torch.cuda.get_device_properties(device).total_memory / (1024 ** 3)
+        auto_tr, auto_mib = select_vram_speed_defaults(
+            total_gb, grad_checkpoint=grad_checkpoint
+        )
+
+    res_tr = auto_tr if is_auto_tr else int(t_repeats)
+    res_mib = auto_mib if is_auto_mib else int(max_infer_batch)
+    if res_tr < 1 or res_mib < 1:
+        raise ValueError("t_repeats and max_infer_batch must be >= 1")
+    return res_tr, res_mib
 
 
 def resolve_gpu_batch_config(

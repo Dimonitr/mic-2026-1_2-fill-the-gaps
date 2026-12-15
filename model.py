@@ -2,7 +2,8 @@
 
 from __future__ import annotations
 
-from typing import Dict, Optional
+from contextlib import nullcontext
+from typing import Dict, Optional, Tuple
 
 import numpy as np
 import torch
@@ -140,49 +141,95 @@ class EMA:
         self.shadow = {k: v.to(device) for k, v in state["shadow"].items()}
 
 
+def _autocast_ctx(
+    device: torch.device,
+    use_amp: bool = True,
+    amp_dtype: Optional[torch.dtype] = None,
+):
+    if not use_amp or device.type != "cuda":
+        return nullcontext()
+    if amp_dtype is None:
+        amp_dtype = torch.bfloat16 if torch.cuda.is_bf16_supported() else torch.float16
+    if hasattr(torch, "amp") and hasattr(torch.amp, "autocast"):
+        return torch.amp.autocast("cuda", dtype=amp_dtype, enabled=True)
+    return torch.cuda.amp.autocast(dtype=amp_dtype, enabled=True)
+
+
+def _ot_pair_batch(
+    x0: torch.Tensor, x1: torch.Tensor
+) -> Tuple[torch.Tensor, torch.Tensor]:
+    """Solve exact minibatch Optimal Transport coupling between noise x0 and data x1."""
+    import ot
+
+    B = x1.shape[0]
+    x0_flat = x0.view(B, -1).float()
+    x1_flat = x1.view(B, -1).float()
+    M = torch.cdist(x0_flat, x1_flat, p=2).pow(2).detach().cpu().numpy().astype(np.float64)
+    a = np.full(B, 1.0 / B, dtype=np.float64)
+    b = np.full(B, 1.0 / B, dtype=np.float64)
+    plan = ot.emd(a, b, M)
+    p = plan.ravel()
+    p_sum = p.sum()
+    if p_sum > 0:
+        p = p / p_sum
+        choices = np.random.choice(B * B, size=B, replace=True, p=p)
+        idx0, idx1 = np.divmod(choices, B)
+        x0 = x0[torch.as_tensor(idx0, device=x1.device, dtype=torch.long)]
+        x1 = x1[torch.as_tensor(idx1, device=x1.device, dtype=torch.long)]
+    return x0, x1
+
+
 def compute_ot_cfm_loss(
     model: nn.Module,
     x1: torch.Tensor,
     use_ot: bool = True,
     noise: Optional[torch.Tensor] = None,
     t: Optional[torch.Tensor] = None,
+    t_repeats: int = 1,
+    channels_last: bool = False,
 ) -> torch.Tensor:
     """
     Optimal-Transport Conditional Flow Matching objective:
       x_t = t * x_1 + (1 - t) * x_0,   target velocity u_t = x_1 - x_0.
+    Supports stratified multi-timestep repeats (`t_repeats > 1`) in one fused forward pass.
     """
     B = x1.shape[0]
-    x0 = noise.to(x1.device) if noise is not None else torch.randn_like(x1)
+    repeats = max(1, int(t_repeats)) if (noise is None and t is None) else 1
 
-    if use_ot and B > 1:
-        import ot
-
-        x0_flat = x0.view(B, -1).float()
-        x1_flat = x1.view(B, -1).float()
-        # Pairwise squared Euclidean distances computed on GPU
-        M = torch.cdist(x0_flat, x1_flat, p=2).pow(2).detach().cpu().numpy().astype(np.float64)
-        a = np.full(B, 1.0 / B, dtype=np.float64)
-        b = np.full(B, 1.0 / B, dtype=np.float64)
-        plan = ot.emd(a, b, M)
-        p = plan.ravel()
-        p_sum = p.sum()
-        if p_sum > 0:
-            p = p / p_sum
-            choices = np.random.choice(B * B, size=B, replace=True, p=p)
-            idx0, idx1 = np.divmod(choices, B)
-            x0 = x0[torch.as_tensor(idx0, device=x1.device, dtype=torch.long)]
-            x1 = x1[torch.as_tensor(idx1, device=x1.device, dtype=torch.long)]
-
-    if t is None:
-        t = torch.rand(B, device=x1.device, dtype=x1.dtype)
+    if repeats == 1:
+        x0 = noise.to(x1.device) if noise is not None else torch.randn_like(x1)
+        x1_cur = x1
+        if use_ot and B > 1:
+            x0, x1_cur = _ot_pair_batch(x0, x1_cur)
+        t_cur = (
+            t.to(device=x1.device, dtype=x1.dtype)
+            if t is not None
+            else torch.rand(B, device=x1.device, dtype=x1.dtype)
+        )
+        t_view = t_cur.view(B, 1, 1, 1)
+        xt = t_view * x1_cur + (1.0 - t_view) * x0
+        target_v = x1_cur - x0
+        t_all = t_cur
     else:
-        t = t.to(device=x1.device, dtype=x1.dtype)
+        xs_t, targets, ts = [], [], []
+        for r in range(repeats):
+            x0_r = torch.randn_like(x1)
+            x1_r = x1
+            if use_ot and B > 1:
+                x0_r, x1_r = _ot_pair_batch(x0_r, x1_r)
+            t_r = (r + torch.rand(B, device=x1.device, dtype=x1.dtype)) / float(repeats)
+            t_view = t_r.view(B, 1, 1, 1)
+            xs_t.append(t_view * x1_r + (1.0 - t_view) * x0_r)
+            targets.append(x1_r - x0_r)
+            ts.append(t_r)
+        xt = torch.cat(xs_t, dim=0)
+        target_v = torch.cat(targets, dim=0)
+        t_all = torch.cat(ts, dim=0)
 
-    t_view = t.view(B, 1, 1, 1)
-    xt = t_view * x1 + (1.0 - t_view) * x0
-    target_v = x1 - x0
-    pred_v = model(xt, t)
-    return F.mse_loss(pred_v, target_v)
+    if channels_last and xt.ndim == 4:
+        xt = xt.contiguous(memory_format=torch.channels_last)
+    pred_v = model(xt, t_all)
+    return F.mse_loss(pred_v.float(), target_v.float())
 
 
 class RestoraFlowSampler:
@@ -197,6 +244,9 @@ class RestoraFlowSampler:
         device: torch.device,
         ode_steps: int = 64,
         seed: Optional[int] = None,
+        use_amp: bool = True,
+        amp_dtype: Optional[torch.dtype] = None,
+        channels_last: bool = True,
     ) -> torch.Tensor:
         model.eval()
         in_channels = int(getattr(model, "in_channels", 1))
@@ -210,35 +260,41 @@ class RestoraFlowSampler:
                 generator=gen,
             )
         ts = torch.linspace(0.0, 1.0, int(ode_steps) + 1, device=device)
-        for idx in range(len(ts) - 1):
-            t_cur = ts[idx]
-            dt = ts[idx + 1] - t_cur
-            t_vec = t_cur.repeat(n_samples)
-            x = x + dt * model(x, t_vec)
+        use_cl = bool(channels_last and device.type == "cuda")
+        with _autocast_ctx(device, use_amp=use_amp, amp_dtype=amp_dtype):
+            for idx in range(len(ts) - 1):
+                t_cur = ts[idx]
+                dt = ts[idx + 1] - t_cur
+                t_vec = t_cur.repeat(n_samples)
+                x_in = x.contiguous(memory_format=torch.channels_last) if use_cl else x
+                v = model(x_in, t_vec).float()
+                x = x + dt * v
         return x.clamp(-1.0, 1.0)
 
     @staticmethod
     @torch.no_grad()
-    def sample_inpaint_batch(
+    def sample_inpaint_multi_image(
         model: nn.Module,
-        x_obs: torch.Tensor,
-        keep_mask: torch.Tensor,
+        x_obs_batch: torch.Tensor,
+        keep_mask_batch: torch.Tensor,
         ode_steps: int = 64,
         correction_steps: int = 1,
         num_samples: int = 10,
-        sample_batch_size: int = 10,
+        max_batch_size: int = 256,
         seed: Optional[int] = None,
         clip_x1: float = 1.5,
         target_ch: Optional[int] = None,
+        use_amp: bool = True,
+        amp_dtype: Optional[torch.dtype] = None,
+        channels_last: bool = True,
     ) -> torch.Tensor:
         """
-        Generate `num_samples` stochastic inpainting realizations for a single 2D or 2.5D stack.
+        Generate `num_samples` stochastic inpainting realizations for `M` images jointly.
 
         Args:
-            x_obs:     (1, C, H, W) normalized observed image/stack in [-1, 1].
-            keep_mask: (1, C, H, W) float mask where 1.0 = known pixel, 0.0 = missing.
-            target_ch: if set, extract only channel `target_ch` -> shape (num_samples, H, W);
-                       otherwise return all channels -> shape (num_samples, C, H, W).
+            x_obs_batch:     (M, C, H, W) normalized observed images/stacks in [-1, 1].
+            keep_mask_batch: (M, C, H, W) float masks where 1.0 = known, 0.0 = missing.
+            target_ch:       if set, returns (M, num_samples, H, W); else (M, num_samples, C, H, W).
         """
         from generative_model.scheduler import get_schedule_jump
 
@@ -246,7 +302,9 @@ class RestoraFlowSampler:
             raise ValueError("correction_steps must be >= 1")
 
         model.eval()
-        device = x_obs.device
+        device = x_obs_batch.device
+        M, C, H, W = x_obs_batch.shape
+        K = int(num_samples)
 
         times = get_schedule_jump(
             t_T=int(ode_steps),
@@ -263,42 +321,89 @@ class RestoraFlowSampler:
         if gen is not None and seed is not None:
             gen.manual_seed(int(seed))
 
+        x_obs_exp = x_obs_batch.repeat_interleave(K, dim=0)
+        mask_exp = keep_mask_batch.repeat_interleave(K, dim=0)
+        total_traj = M * K
+        chunk_bs = max(1, int(max_batch_size))
+        use_cl = bool(channels_last and device.type == "cuda")
+
         outputs = []
-        remaining = int(num_samples)
-        while remaining > 0:
-            bs = min(remaining, int(sample_batch_size))
-            x_obs_b = x_obs.expand(bs, -1, -1, -1)
-            mask_b = keep_mask.expand(bs, -1, -1, -1)
+        with _autocast_ctx(device, use_amp=use_amp, amp_dtype=amp_dtype):
+            for start in range(0, total_traj, chunk_bs):
+                end = min(total_traj, start + chunk_bs)
+                x_obs_b = x_obs_exp[start:end]
+                mask_b = mask_exp[start:end]
+                bs = end - start
 
-            x = torch.randn(x_obs_b.shape, device=device, generator=gen)
-            pred_x_start = False
-            out_sample = x
+                x = torch.randn(x_obs_b.shape, device=device, dtype=torch.float32, generator=gen)
+                pred_x_start = False
+                out_sample = x
 
-            for t_last, t_cur in time_pairs:
-                if t_last < t_cur:
-                    if pred_x_start:
-                        eps = torch.randn(x.shape, device=device, generator=gen)
-                        z_prim = t_last * x_obs_b + (1.0 - t_last) * eps
-                        x = mask_b * z_prim + (1.0 - mask_b) * x
+                for t_last, t_cur in time_pairs:
+                    if t_last < t_cur:
+                        if pred_x_start:
+                            eps = torch.randn(x.shape, device=device, dtype=torch.float32, generator=gen)
+                            z_prim = t_last * x_obs_b + (1.0 - t_last) * eps
+                            x = mask_b * z_prim + (1.0 - mask_b) * x
 
-                    delta_t = t_cur - t_last
-                    t_vec = torch.full((bs,), float(t_last), device=device, dtype=x.dtype)
-                    x = x + delta_t * model(x, t_vec)
-                    out_sample = x
-                    pred_x_start = True
+                        delta_t = t_cur - t_last
+                        t_vec = torch.full((bs,), float(t_last), device=device, dtype=torch.float32)
+                        x_in = x.contiguous(memory_format=torch.channels_last) if use_cl else x
+                        v = model(x_in, t_vec).float()
+                        x = x + delta_t * v
+                        out_sample = x
+                        pred_x_start = True
+                    else:
+                        t_vec = torch.full((bs,), float(t_last), device=device, dtype=torch.float32)
+                        x_in = x.contiguous(memory_format=torch.channels_last) if use_cl else x
+                        v = model(x_in, t_vec).float()
+                        x_1_prim = (x + (1.0 - t_last) * v).clamp(-clip_x1, clip_x1)
+                        eps = torch.randn(x.shape, device=device, dtype=torch.float32, generator=gen)
+                        x = t_cur * x_1_prim + (1.0 - t_cur) * eps
+
+                out_sample = out_sample.clamp(-1.0, 1.0)
+                out_sample = mask_b * x_obs_b + (1.0 - mask_b) * out_sample
+                if target_ch is not None:
+                    outputs.append(out_sample[:, target_ch].detach().cpu())
                 else:
-                    # Trajectory correction jump back to t_cur
-                    t_vec = torch.full((bs,), float(t_last), device=device, dtype=x.dtype)
-                    x_1_prim = (x + (1.0 - t_last) * model(x, t_vec)).clamp(-clip_x1, clip_x1)
-                    eps = torch.randn(x.shape, device=device, generator=gen)
-                    x = t_cur * x_1_prim + (1.0 - t_cur) * eps
+                    outputs.append(out_sample.detach().cpu())
 
-            out_sample = out_sample.clamp(-1.0, 1.0)
-            out_sample = mask_b * x_obs_b + (1.0 - mask_b) * out_sample
-            if target_ch is not None:
-                outputs.append(out_sample[:, target_ch].detach().cpu())
-            else:
-                outputs.append(out_sample.detach().cpu())
-            remaining -= bs
+        all_out = torch.cat(outputs, dim=0)
+        if target_ch is not None:
+            return all_out.view(M, K, H, W)
+        return all_out.view(M, K, C, H, W)
 
-        return torch.cat(outputs, dim=0)
+    @staticmethod
+    @torch.no_grad()
+    def sample_inpaint_batch(
+        model: nn.Module,
+        x_obs: torch.Tensor,
+        keep_mask: torch.Tensor,
+        ode_steps: int = 64,
+        correction_steps: int = 1,
+        num_samples: int = 10,
+        sample_batch_size: int = 10,
+        seed: Optional[int] = None,
+        clip_x1: float = 1.5,
+        target_ch: Optional[int] = None,
+        use_amp: bool = True,
+        amp_dtype: Optional[torch.dtype] = None,
+        channels_last: bool = True,
+    ) -> torch.Tensor:
+        """Convenience wrapper for single-image multi-sample inpainting."""
+        out = RestoraFlowSampler.sample_inpaint_multi_image(
+            model=model,
+            x_obs_batch=x_obs,
+            keep_mask_batch=keep_mask,
+            ode_steps=ode_steps,
+            correction_steps=correction_steps,
+            num_samples=num_samples,
+            max_batch_size=sample_batch_size,
+            seed=seed,
+            clip_x1=clip_x1,
+            target_ch=target_ch,
+            use_amp=use_amp,
+            amp_dtype=amp_dtype,
+            channels_last=channels_last,
+        )
+        return out.squeeze(0)

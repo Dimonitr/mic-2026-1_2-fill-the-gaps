@@ -664,3 +664,128 @@ class MicroscopyCleanDataset(Dataset):
         if self.train:
             stack = self._augment_stack(stack)
         return torch.from_numpy(stack)
+
+
+class GPUMicroscopyLoader:
+    """
+    GPU-resident dataloader that stores all normalized clean frames in VRAM and performs
+    batched flips, 90-deg rotations, temporal reversals, and affine crops directly on GPU.
+    """
+
+    def __init__(
+        self,
+        image_paths: Sequence[str | Path],
+        device: "torch.device",
+        batch_size: int,
+        image_size: int = 256,
+        train: bool = False,
+        drop_last: bool = False,
+        use_crop_aug: bool = True,
+        stack_depth: int = 1,
+        stack_mode: str = "centered",
+    ) -> None:
+        from scar import read_image
+
+        self.paths = [Path(p) for p in image_paths]
+        self.device = device
+        self.batch_size = min(int(batch_size), len(self.paths))
+        self.image_size = int(image_size)
+        self.train = bool(train)
+        self.drop_last = bool(drop_last)
+        self.use_crop_aug = bool(use_crop_aug)
+        self.stack_depth = int(stack_depth)
+        self.stack_mode = str(stack_mode)
+
+        unique_paths = sorted({p.resolve() for p in self.paths})
+        path_to_idx = {p: i for i, p in enumerate(unique_paths)}
+        frames_np = np.empty((len(unique_paths), self.image_size, self.image_size), dtype=np.float32)
+        for i, p in enumerate(unique_paths):
+            gray = to_grayscale_float(read_image(p))
+            norm, _, _ = normalize_to_model(gray, damaged_mask=None)
+            frames_np[i] = resize_clean_for_model(norm, self.image_size)
+
+        self.frames = torch.from_numpy(frames_np).to(device=self.device, dtype=torch.float32)
+
+        lookup = build_neighbor_lookup(self.paths, self.stack_depth, self.stack_mode)
+        idx_rows = [
+            [path_to_idx[nb.resolve()] for nb in lookup[p.resolve()][0]]
+            for p in self.paths
+        ]
+        self.stack_indices = torch.tensor(idx_rows, device=self.device, dtype=torch.long)
+        self.n_samples = len(idx_rows)
+
+    def __len__(self) -> int:
+        if self.drop_last:
+            return self.n_samples // self.batch_size
+        return (self.n_samples + self.batch_size - 1) // self.batch_size
+
+    @torch.no_grad()
+    def _augment_batch(self, batch: "torch.Tensor") -> "torch.Tensor":
+        import torch.nn.functional as F
+
+        B, S, H, W = batch.shape
+        dev = batch.device
+
+        # Synchronized per-sample horizontal & vertical flips
+        h_mask = torch.rand(B, device=dev) < 0.5
+        if h_mask.any():
+            batch[h_mask] = torch.flip(batch[h_mask], dims=(-1,))
+
+        v_mask = torch.rand(B, device=dev) < 0.5
+        if v_mask.any():
+            batch[v_mask] = torch.flip(batch[v_mask], dims=(-2,))
+
+        # Per-sample 90-degree rotations
+        ks = torch.randint(0, 4, (B,), device=dev)
+        for k in (1, 2, 3):
+            rmask = ks == k
+            if rmask.any():
+                batch[rmask] = torch.rot90(batch[rmask], k=k, dims=(-2, -1))
+
+        # Temporal reversal symmetry for centered 2.5D stacks
+        if self.stack_mode == "centered" and S > 1:
+            t_mask = torch.rand(B, device=dev) < 0.5
+            if t_mask.any():
+                batch[t_mask] = torch.flip(batch[t_mask], dims=(1,))
+
+        # Vectorized random crop & resize via affine_grid + grid_sample
+        if self.use_crop_aug:
+            do_crop = torch.rand(B, device=dev) < 0.5
+            if do_crop.any():
+                scales = torch.ones(B, device=dev, dtype=torch.float32)
+                scales[do_crop] = torch.empty(
+                    int(do_crop.sum().item()), device=dev, dtype=torch.float32
+                ).uniform_(0.85, 1.0)
+                max_shift = 1.0 - scales
+                tx = (torch.rand(B, device=dev) * 2.0 - 1.0) * max_shift
+                ty = (torch.rand(B, device=dev) * 2.0 - 1.0) * max_shift
+                theta = torch.zeros((B, 2, 3), device=dev, dtype=torch.float32)
+                theta[:, 0, 0] = scales
+                theta[:, 1, 1] = scales
+                theta[:, 0, 2] = tx
+                theta[:, 1, 2] = ty
+                grid = F.affine_grid(theta, batch.shape, align_corners=False)
+                batch = F.grid_sample(
+                    batch,
+                    grid,
+                    mode="bilinear",
+                    padding_mode="border",
+                    align_corners=False,
+                ).clamp(-1.0, 1.0)
+
+        return batch
+
+    def __iter__(self):
+        if self.train:
+            perm = torch.randperm(self.n_samples, device=self.device)
+        else:
+            perm = torch.arange(self.n_samples, device=self.device)
+
+        limit = (self.n_samples // self.batch_size) * self.batch_size if self.drop_last else self.n_samples
+        for start in range(0, limit, self.batch_size):
+            batch_idx = perm[start : start + self.batch_size]
+            sel = self.stack_indices[batch_idx]  # (B, S)
+            batch = self.frames[sel]             # (B, S, H, W)
+            if self.train:
+                batch = self._augment_batch(batch)
+            yield batch
