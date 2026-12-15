@@ -5,11 +5,12 @@ Self-contained Optimal-Transport Flow Matching + Restora-Flow mask-guided probab
 ## Architecture & Design
 
 - **Model**: Reuses `UNetModel` (`create_model`) and `get_schedule_jump` from `../Restora-Flow/medical/generative_model/` with `ScaledTimeUNet` ($t \in [0, 1] \to [0, 1000]$) and EMA (`decay=0.999`).
-- **Data**: Uses all 590 images in `../Images/` as 1-channel grayscale normalized per-image (known pixels only during inference) to `[-1, 1]` at `256x256`.
-  - Leak-free group-stratified train/val/test splits (`80% / 10% / 10%`) keep duplicate `.gwy` copies (`002.gwy.tiff` & `002.gwy (2).tiff`) and adjacent timestamped session chunks together.
+- **Data & Strict No-Leakage Splits**: Uses all 590 images in `../Images/` normalized per-image (known pixels only during inference) to `[-1, 1]` at `256x256`.
+  - **Strict acquisition-date splits (`80% / 10% / 10%`)**: Dated sequences (`2020-06-*`, `2022-*`) are partitioned strictly by **whole acquisition date** (zero same-date overlap between train, val, and test), and non-dated ordered `.gwy.tiff` sequences are split into contiguous chronological blocks.
+  - **2.5D Temporal Mode (`--stack-depth 3` or `5`)**: Stacks consecutive frames (`centered` `[t-1, t, t+1]` or `causal` `[t-2, t-1, t]`) along the channel axis (`in_channels = out_channels = stack_depth`), fusing temporal context from neighboring frames via Restora-Flow's mask-guided ODE sampling (`--neighbor-mode clean|scarred`).
   - Mask-safe normalized convolution resizing prevents scar fill values from bleeding into valid pixels when resizing `300x200 -> 256x256`.
   - Outputs are mapped back to native resolution, bit depth (`uint8`/`uint16`), and channel layout (`(H, W)` or `(H, W, 3)`) with exact data consistency on unmasked pixels.
-- **Probabilistic Inpainting & Scoring**: Runs `K=10` stochastic Restora-Flow trajectories per test image, uses the pixelwise mean as the reconstruction and pixelwise std as the uncertainty map, and scores with `../2026_ML_for_Microscopy/.../starter_kit/evaluate.py --uncertainty`.
+- **Probabilistic Inpainting & Scoring**: Runs `K=10` stochastic Restora-Flow trajectories per test image, uses the pixelwise mean as the reconstruction and pixelwise std as the uncertainty map, and scores with `../2026_ML_for_Microscopy/.../starter_kit/evaluate.py --uncertainty` across either named recipes (`--scar-mode each`) or random 1–3 scar combinations (`--scar-mode random --scar-k 1-3`).
 
 ## Files
 
@@ -42,26 +43,26 @@ cd /gpfs/helios/projects/PerkinElmer/brightfield-to-fluorescence-translation/bf-
 module load any/python/3.8.3-conda
 conda activate hackathon
 
-# 1. Fast 2-epoch smoke test (auto-tunes batch size to the node's GPU VRAM)
+# 1. Fast 2-epoch 2.5D smoke test (strict whole-date splits, stack_depth=3)
 python -u train.py \
     --smoke-test \
-    --out-dir runs/smoke_test \
-    --splits runs/smoke_test/splits.json
+    --stack-depth 3 \
+    --stack-mode centered \
+    --overwrite-splits \
+    --out-dir runs/smoke_test_25d \
+    --splits runs/smoke_test_25d/splits.json
 
-# Optional: test AMP-safe activation checkpointing on 16 GB or 32 GB V100
-python -u train.py \
-    --smoke-test \
-    --grad-checkpoint \
-    --out-dir runs/smoke_test_ckpt \
-    --splits runs/smoke_test_ckpt/splits.json
-
-# 2. Smoke-test evaluation & visualizations on 4 held-out test images
+# 2. Smoke-test evaluation with random 1-3 scar combinations (matching collaborator)
 python -u evaluate_and_visualize.py \
-    --checkpoint runs/smoke_test/checkpoints/best_val_psnr.pt \
-    --splits runs/smoke_test/splits.json \
-    --out-dir runs/smoke_test/eval_smoke \
-    --recipes afm_scan,torn \
-    --max-test-images 4 \
+    --checkpoint runs/smoke_test_25d/checkpoints/best_val_psnr.pt \
+    --splits runs/smoke_test_25d/splits.json \
+    --out-dir runs/smoke_test_25d/eval_random_k1_3 \
+    --scar-mode random \
+    --scar-k 1-3 \
+    --min-coverage 0.05 \
+    --max-coverage 0.50 \
+    --neighbor-mode clean \
+    --max-test-images 6 \
     --num-samples 4 \
     --sample-batch-size auto \
     --ode-steps 16

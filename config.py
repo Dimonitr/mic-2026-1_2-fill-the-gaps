@@ -56,6 +56,9 @@ class TrainConfig:
     image_size: int = 256
     in_channels: int = 1
     out_channels: int = 1
+    stack_depth: int = 1
+    stack_mode: str = "centered"
+    strict_date_split: bool = True
     train_frac: float = 0.80
     val_frac: float = 0.10
     test_frac: float = 0.10

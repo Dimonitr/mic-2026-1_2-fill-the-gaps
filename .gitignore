@@ -4,6 +4,7 @@ __pycache__/
 .ipynb_checkpoints/
 out/
 runs/
+splits.json
 *.pt
 *.pth
 *.ckpt

@@ -1,4 +1,4 @@
-"""Dataset discovery, leak-free splitting, normalization, and mask-safe resizing."""
+"""Dataset discovery, strict date-based splitting, 2.5D sequencing, normalization, and resizing."""
 
 from __future__ import annotations
 
@@ -7,6 +7,7 @@ import random
 import re
 import struct
 from collections import defaultdict
+from datetime import datetime
 from pathlib import Path
 from typing import Dict, List, Optional, Sequence, Tuple
 
@@ -25,8 +26,11 @@ except ImportError:  # pragma: no cover - allows stdlib split checks without tor
 
 IMG_EXTS = {".png", ".tif", ".tiff", ".jpg", ".jpeg", ".bmp", ".npy"}
 
+_DATE_TIME_RE = re.compile(r"^(\d{4}-\d{2}-\d{2})_(\d{2}-\d{2}-\d{2})__(.+)$")
 _DATE_RE = re.compile(r"^(\d{4}-\d{2}-\d{2})_(.+)$")
-_GWY_COPY_RE = re.compile(r"^(.+?\.gwy)(?:\s*\(\d+\))?$", re.IGNORECASE)
+_GWY_3DIGIT_RE = re.compile(r"^(\d{3})\.gwy\.tiff$", re.IGNORECASE)
+_GWY_COPY2_RE = re.compile(r"^(\d{3})\.gwy\s*\((\d+)\)\.tiff$", re.IGNORECASE)
+_GWY_2DIGIT_RE = re.compile(r"^(\d{2})\.gwy\.tiff$", re.IGNORECASE)
 
 
 def discover_images(images_dir: Path | str) -> List[Path]:
@@ -80,44 +84,93 @@ def _read_header_subtype(path: Path) -> str:
     return f"other_{ext.lstrip('.')}"
 
 
-def infer_base_group_key(filename: str) -> str:
-    """Group duplicate copies (e.g. `002.gwy (2).tiff`) and session dates together."""
-    stem = Path(filename).stem
-    date_match = _DATE_RE.match(stem)
-    if date_match:
-        return f"date_{date_match.group(1)}"
-    gwy_match = _GWY_COPY_RE.match(stem)
-    if gwy_match:
-        return f"gwy_{gwy_match.group(1).lower()}"
-    cleaned = re.sub(r"\s*\(\d+\)$", "", stem).strip().lower()
-    return f"file_{cleaned}"
+def classify_sequence_family(path: Path) -> str:
+    """Classify an image into its acquisition sequence family."""
+    name = path.name
+    ext = path.suffix.lower()
+    if _DATE_RE.match(path.stem):
+        return "dated_png" if ext == ".png" else "dated_tiff"
+    if _GWY_3DIGIT_RE.match(name):
+        return "nondated_3digit"
+    if _GWY_COPY2_RE.match(name):
+        return "nondated_copy2"
+    if _GWY_2DIGIT_RE.match(name):
+        return "nondated_2digit"
+    return "other"
 
 
-def _build_split_groups(files: Sequence[Path], chunk_size: int = 15) -> Dict[str, List[Path]]:
-    """
-    Build leakage-resistant groups stratified by (subtype, base_group).
+def extract_acquisition_date(path: Path) -> Optional[str]:
+    """Return YYYY-MM-DD acquisition date if present in filename, else None."""
+    m = _DATE_RE.match(path.stem)
+    return m.group(1) if m else None
 
-    Large same-day timestamped acquisition sequences are divided into contiguous
-    temporal chunks of `chunk_size` frames so adjacent frames stay together while
-    allowing every subtype/date regime to contribute to train/val/test.
-    """
-    buckets: Dict[Tuple[str, str], List[Path]] = defaultdict(list)
-    for f in sorted(files, key=lambda p: p.name):
-        subtype = _read_header_subtype(f)
-        base_key = infer_base_group_key(f.name)
-        buckets[(subtype, base_key)].append(f)
 
-    groups: Dict[str, List[Path]] = {}
-    for (subtype, base_key), members in sorted(buckets.items()):
-        members_sorted = sorted(members, key=lambda p: p.name)
-        if base_key.startswith("date_") and len(members_sorted) > chunk_size:
-            n_chunks = max(1, (len(members_sorted) + chunk_size - 1) // chunk_size)
-            for idx in range(n_chunks):
-                chunk = members_sorted[idx * chunk_size:(idx + 1) * chunk_size]
-                groups[f"{subtype}::{base_key}::chunk{idx:03d}"] = chunk
+def parse_frame_sort_key(path: Path) -> Tuple[int, float, str]:
+    """Return a chronological sort key (family_order, numeric_timestamp_or_index, name)."""
+    name = path.name
+    m_dt = _DATE_TIME_RE.match(path.stem)
+    if m_dt:
+        dt = datetime.strptime(f"{m_dt.group(1)}_{m_dt.group(2)}", "%Y-%m-%d_%H-%M-%S")
+        return (0, dt.timestamp(), name)
+    m_d = _DATE_RE.match(path.stem)
+    if m_d:
+        dt = datetime.strptime(m_d.group(1), "%Y-%m-%d")
+        return (0, dt.timestamp(), name)
+    m3 = _GWY_3DIGIT_RE.match(name)
+    if m3:
+        return (1, float(int(m3.group(1))), name)
+    mc = _GWY_COPY2_RE.match(name)
+    if mc:
+        return (2, float(int(mc.group(1))) + 0.01 * int(mc.group(2)), name)
+    m2 = _GWY_2DIGIT_RE.match(name)
+    if m2:
+        return (3, float(int(m2.group(1))), name)
+    return (4, 0.0, name)
+
+
+def _pick_subset_closest(
+    items: List[Tuple[str, List[Path]]],
+    target: int,
+    max_keep_remaining: int,
+    rng: random.Random,
+) -> Tuple[List[Tuple[str, List[Path]]], List[Tuple[str, List[Path]]]]:
+    """Pick a subset of whole date groups whose total size is closest to `target`."""
+    total = sum(len(m) for _, m in items)
+    shuffled = list(items)
+    rng.shuffle(shuffled)
+    n = len(shuffled)
+
+    if n <= 18:
+        best_mask = None
+        best_score = (float("inf"), float("inf"))
+        for mask in range(1, 1 << n):
+            sel_cnt = sum(len(shuffled[i][1]) for i in range(n) if (mask >> i) & 1)
+            rem_cnt = total - sel_cnt
+            if rem_cnt < max_keep_remaining:
+                continue
+            k_sel = bin(mask).count("1")
+            score = (abs(sel_cnt - target), k_sel)
+            if score < best_score:
+                best_score = score
+                best_mask = mask
+        if best_mask is not None:
+            chosen = [shuffled[i] for i in range(n) if (best_mask >> i) & 1]
+            rest = [shuffled[i] for i in range(n) if not ((best_mask >> i) & 1)]
+            return chosen, rest
+
+    # Fallback greedy for large group counts
+    chosen, rest = [], []
+    acc = 0
+    for item in shuffled:
+        cnt = len(item[1])
+        if total - (acc + cnt) >= max_keep_remaining and (
+            acc == 0 or abs((acc + cnt) - target) <= abs(acc - target)
+        ):
+            chosen.append(item)
+            acc += cnt
         else:
-            groups[f"{subtype}::{base_key}"] = members_sorted
-    return groups
+            rest.append(item)
+    return chosen, rest
 
 
 def create_or_load_splits(
@@ -129,57 +182,102 @@ def create_or_load_splits(
     seed: int = 42,
     overwrite: bool = False,
 ) -> dict:
-    """Create deterministic group-stratified train/val/test splits or load existing splits.json."""
+    """
+    Create deterministic leak-free train/val/test splits or load existing splits.json.
+
+    - Dated PNGs and dated TIFFs are grouped strictly by whole acquisition date
+      (YYYY-MM-DD), guaranteeing zero same-date leakage across train/val/test.
+    - Non-dated ordered .gwy.tiff sequences are split into contiguous chronological
+      blocks (train -> val -> test) rather than interleaved.
+    """
     splits_file = Path(splits_path)
     if splits_file.exists() and not overwrite:
         with open(splits_file, "r", encoding="utf-8") as fh:
-            return json.load(fh)
+            existing = json.load(fh)
+        if existing.get("strict_date_split", False):
+            return existing
 
     if abs((train_frac + val_frac + test_frac) - 1.0) > 1e-6:
         raise ValueError("train_frac + val_frac + test_frac must equal 1.0")
 
     files = discover_images(images_dir)
-    groups = _build_split_groups(files)
-
-    # Organize groups by subtype so each split gets proportional representation
-    by_subtype: Dict[str, List[Tuple[str, List[Path]]]] = defaultdict(list)
-    for gkey, members in groups.items():
-        subtype = gkey.split("::", 1)[0]
-        by_subtype[subtype].append((gkey, members))
-
     rng = random.Random(seed)
+
     split_files: Dict[str, List[str]] = {"train": [], "val": [], "test": []}
     split_subtypes: Dict[str, Dict[str, int]] = {
         "train": defaultdict(int),
         "val": defaultdict(int),
         "test": defaultdict(int),
     }
+    split_dates: Dict[str, set] = {"train": set(), "val": set(), "test": set()}
 
-    for subtype, st_groups in sorted(by_subtype.items()):
-        st_groups_shuffled = list(st_groups)
-        rng.shuffle(st_groups_shuffled)
-        total_st = sum(len(m) for _, m in st_groups_shuffled)
-        target_val = max(1, round(total_st * val_frac)) if len(st_groups_shuffled) >= 3 else 0
-        target_test = max(1, round(total_st * test_frac)) if len(st_groups_shuffled) >= 3 else 0
+    by_family: Dict[str, List[Path]] = defaultdict(list)
+    for f in files:
+        by_family[classify_sequence_family(f)].append(f)
 
-        counts = {"train": 0, "val": 0, "test": 0}
-        # Fill val and test first with small groups up to target, rest to train
-        for gkey, members in st_groups_shuffled:
-            n = len(members)
-            if counts["val"] < target_val and (counts["val"] + n <= target_val + max(2, n // 2) or counts["val"] == 0):
-                dest = "val"
-            elif counts["test"] < target_test and (counts["test"] + n <= target_test + max(2, n // 2) or counts["test"] == 0):
-                dest = "test"
-            else:
-                dest = "train"
-            counts[dest] += n
-            split_subtypes[dest][subtype] += n
-            for p in members:
+    # 1. Assign dated families globally by whole acquisition date so identical dates
+    #    across .tif/.tiff (e.g. 2022-04-19) never cross splits.
+    dated_by_date: Dict[str, List[Path]] = defaultdict(list)
+    dated_png_dates = set()
+    for fam in ("dated_png", "dated_tiff"):
+        for f in by_family.get(fam, []):
+            d = extract_acquisition_date(f)
+            if d is None:
+                continue
+            dated_by_date[d].append(f)
+            if fam == "dated_png":
+                dated_png_dates.add(d)
+
+    png_date_items = sorted((d, dated_by_date[d]) for d in dated_png_dates)
+    tiff_only_items = sorted(
+        (d, members) for d, members in dated_by_date.items() if d not in dated_png_dates
+    )
+
+    for fam_name, date_items in (("dated_png", png_date_items), ("dated_tiff", tiff_only_items)):
+        if not date_items:
+            continue
+        total_n = sum(len(m) for _, m in date_items)
+        if len(date_items) >= 3:
+            target_val = max(1, round(total_n * val_frac))
+            target_test = max(1, round(total_n * test_frac))
+            min_train_keep = max(1, int(round(total_n * max(0.5, train_frac * 0.7))))
+            val_items, rem_items = _pick_subset_closest(
+                date_items, target_val, max_keep_remaining=target_test + min_train_keep, rng=rng
+            )
+            test_items, train_items = _pick_subset_closest(
+                rem_items, target_test, max_keep_remaining=min_train_keep, rng=rng
+            )
+        else:
+            train_items, val_items, test_items = date_items, [], []
+
+        for dest, chosen in (("train", train_items), ("val", val_items), ("test", test_items)):
+            for d, members in chosen:
+                split_dates[dest].add(d)
+                for p in sorted(members, key=parse_frame_sort_key):
+                    split_files[dest].append(str(p))
+                    split_subtypes[dest][_read_header_subtype(p)] += 1
+
+    # 2. Split non-dated ordered sequences into strictly contiguous chronological blocks
+    for fam in ("nondated_3digit", "nondated_copy2", "nondated_2digit", "other"):
+        members = sorted(by_family.get(fam, []), key=parse_frame_sort_key)
+        n = len(members)
+        if n == 0:
+            continue
+        if n < 3:
+            alloc = [("train", members)]
+        else:
+            n_val = max(1, round(n * val_frac))
+            n_test = max(1, round(n * test_frac))
+            n_train = max(1, n - n_val - n_test)
+            alloc = [
+                ("train", members[:n_train]),
+                ("val", members[n_train : n_train + n_val]),
+                ("test", members[n_train + n_val :]),
+            ]
+        for dest, chunk in alloc:
+            for p in chunk:
                 split_files[dest].append(str(p))
-
-        # Safety check: ensure train is non-empty for every subtype
-        if counts["train"] == 0 and st_groups_shuffled:
-            raise RuntimeError(f"Subtype {subtype} ended up with 0 train images")
+                split_subtypes[dest][_read_header_subtype(p)] += 1
 
     for k in split_files:
         split_files[k] = sorted(split_files[k])
@@ -187,15 +285,100 @@ def create_or_load_splits(
     payload = {
         "images_dir": str(Path(images_dir).resolve()),
         "seed": seed,
+        "strict_date_split": True,
         "fractions": {"train": train_frac, "val": val_frac, "test": test_frac},
         "counts": {k: len(v) for k, v in split_files.items()},
         "subtypes": {k: dict(sorted(v.items())) for k, v in split_subtypes.items()},
+        "date_groups": {k: sorted(v) for k, v in split_dates.items()},
         "splits": split_files,
     }
     splits_file.parent.mkdir(parents=True, exist_ok=True)
     with open(splits_file, "w", encoding="utf-8") as fh:
         json.dump(payload, fh, indent=2)
     return payload
+
+
+def group_into_sequences(
+    image_paths: Sequence[str | Path],
+    max_gap_sec: float = 86400.0,
+) -> List[List[Path]]:
+    """
+    Partition paths (from a single split) into chronologically ordered sequences.
+
+    For dated sequences, starts a new sequence whenever consecutive frames are separated
+    by more than `max_gap_sec` (default 24h) so unrelated sessions are not linked.
+    """
+    by_family: Dict[str, List[Path]] = defaultdict(list)
+    for p in image_paths:
+        path = Path(p)
+        by_family[classify_sequence_family(path)].append(path)
+
+    sequences: List[List[Path]] = []
+    for fam in ("dated_png", "dated_tiff", "nondated_3digit", "nondated_copy2", "nondated_2digit"):
+        members = sorted(by_family.get(fam, []), key=parse_frame_sort_key)
+        if not members:
+            continue
+        if fam.startswith("dated_"):
+            cur_seq: List[Path] = [members[0]]
+            prev_ts = parse_frame_sort_key(members[0])[1]
+            for m in members[1:]:
+                ts = parse_frame_sort_key(m)[1]
+                if (ts - prev_ts) > max_gap_sec:
+                    sequences.append(cur_seq)
+                    cur_seq = [m]
+                else:
+                    cur_seq.append(m)
+                prev_ts = ts
+            sequences.append(cur_seq)
+        else:
+            sequences.append(members)
+
+    for p in sorted(by_family.get("other", []), key=lambda x: x.name):
+        sequences.append([p])
+
+    return sequences
+
+
+def build_stack_indices(
+    seq_len: int,
+    center_idx: int,
+    stack_depth: int,
+    stack_mode: str = "centered",
+) -> Tuple[List[int], int]:
+    """Return clamped frame indices of length `stack_depth` and target channel index."""
+    if stack_depth < 1:
+        raise ValueError(f"stack_depth must be >= 1, got {stack_depth}")
+    if stack_depth == 1:
+        return [center_idx], 0
+
+    if stack_mode == "centered":
+        if stack_depth % 2 != 1:
+            raise ValueError(f"centered stack_mode requires odd stack_depth, got {stack_depth}")
+        half = stack_depth // 2
+        indices = [min(max(0, center_idx + d), seq_len - 1) for d in range(-half, half + 1)]
+        return indices, half
+    if stack_mode == "causal":
+        indices = [
+            min(max(0, center_idx + d), seq_len - 1)
+            for d in range(-(stack_depth - 1), 1)
+        ]
+        return indices, stack_depth - 1
+    raise ValueError(f"Unknown stack_mode: {stack_mode!r} (expected 'centered' or 'causal')")
+
+
+def build_neighbor_lookup(
+    image_paths: Sequence[str | Path],
+    stack_depth: int,
+    stack_mode: str = "centered",
+) -> Dict[Path, Tuple[List[Path], int]]:
+    """Map each resolved image Path in a split to (stack_paths_len_S, target_ch)."""
+    lookup: Dict[Path, Tuple[List[Path], int]] = {}
+    for seq in group_into_sequences(image_paths):
+        seq_len = len(seq)
+        for idx, p in enumerate(seq):
+            idxs, target_ch = build_stack_indices(seq_len, idx, stack_depth, stack_mode)
+            lookup[p.resolve()] = ([seq[i] for i in idxs], target_ch)
+    return lookup
 
 
 def to_grayscale_float(arr) -> "np.ndarray":
@@ -309,7 +492,6 @@ def resize_scarred_and_mask(
             anti_aliasing=False,
         )
         dmg_res = dmg_f > 0.25
-        # Guard against near-total masking from aggressive threshold on extreme masks
         if dmg_res.mean() > 0.98 and damaged.mean() < 0.95:
             dmg_res = dmg_f > 0.5
         keep_res = (~dmg_res).astype(np.float32)
@@ -318,6 +500,20 @@ def resize_scarred_and_mask(
     x_obs = torch.from_numpy(img_res).unsqueeze(0).unsqueeze(0)
     keep_t = torch.from_numpy(keep_res).unsqueeze(0).unsqueeze(0)
     return x_obs, keep_t
+
+
+def build_25d_inference_tensors(
+    norm_frames: Sequence["np.ndarray"],
+    damaged_masks: Sequence["np.ndarray"],
+    target_size: int = 256,
+) -> Tuple["torch.Tensor", "torch.Tensor"]:
+    """Build (1, S, target_size, target_size) observed & keep-mask tensors for a 2.5D stack."""
+    x_parts, m_parts = [], []
+    for norm2d, dmask in zip(norm_frames, damaged_masks):
+        xo, km = resize_scarred_and_mask(norm2d, dmask, target_size=target_size)
+        x_parts.append(xo)
+        m_parts.append(km)
+    return torch.cat(x_parts, dim=1), torch.cat(m_parts, dim=1)
 
 
 def map_samples_to_native(
@@ -364,7 +560,6 @@ def map_samples_to_native(
     if out.ndim == 2:
         out[damaged] = mean_2d[damaged]
     elif out.ndim == 3 and out.shape[-1] in (3, 4):
-        # Preserve known pixels & alpha channel exactly; fill RGB channels equally in missing region
         out[damaged, :3] = mean_2d[damaged, None]
     elif out.ndim == 3 and out.shape[-1] == 1:
         out[damaged, 0] = mean_2d[damaged]
@@ -381,7 +576,7 @@ def map_samples_to_native(
 
 
 class MicroscopyCleanDataset(Dataset):
-    """Dataset of clean microscopy images normalized to [-1, 1] at model resolution."""
+    """Dataset of clean 2D or 2.5D temporal stacks normalized to [-1, 1] at model resolution."""
 
     def __init__(
         self,
@@ -390,6 +585,8 @@ class MicroscopyCleanDataset(Dataset):
         train: bool = False,
         preload: bool = True,
         use_crop_aug: bool = True,
+        stack_depth: int = 1,
+        stack_mode: str = "centered",
     ) -> None:
         from scar import read_image
 
@@ -397,11 +594,19 @@ class MicroscopyCleanDataset(Dataset):
         self.image_size = int(image_size)
         self.train = bool(train)
         self.use_crop_aug = bool(use_crop_aug)
+        self.stack_depth = int(stack_depth)
+        self.stack_mode = str(stack_mode)
         self._read_image = read_image
-        self._cache: Optional[List["np.ndarray"]] = None
+        self._cache: Optional[Dict[Path, "np.ndarray"]] = None
+
+        lookup = build_neighbor_lookup(self.paths, self.stack_depth, self.stack_mode)
+        self.samples: List[Tuple[List[Path], int]] = [
+            lookup[p.resolve()] for p in self.paths
+        ]
 
         if preload:
-            self._cache = [self._load_and_prep(p) for p in self.paths]
+            unique_paths = sorted({p.resolve() for p in self.paths})
+            self._cache = {p: self._load_and_prep(p) for p in unique_paths}
 
     def _load_and_prep(self, path: Path) -> "np.ndarray":
         arr = self._read_image(path)
@@ -410,38 +615,52 @@ class MicroscopyCleanDataset(Dataset):
         return resize_clean_for_model(norm, self.image_size)
 
     def __len__(self) -> int:
-        return len(self.paths)
+        return len(self.samples)
 
-    def _augment(self, img: "np.ndarray") -> "np.ndarray":
+    def _augment_stack(self, stack: "np.ndarray") -> "np.ndarray":
+        # stack shape: (S, H, W) — apply identical spatial transforms to every slice
         if np.random.random() < 0.5:
-            img = np.fliplr(img)
+            stack = stack[:, :, ::-1]
         if np.random.random() < 0.5:
-            img = np.flipud(img)
+            stack = stack[:, ::-1, :]
         k = int(np.random.randint(0, 4))
         if k:
-            img = np.rot90(img, k)
+            stack = np.rot90(stack, k, axes=(1, 2))
+        if self.stack_mode == "centered" and stack.shape[0] > 1 and np.random.random() < 0.5:
+            stack = stack[::-1]
         if self.use_crop_aug and np.random.random() < 0.5:
             from skimage.transform import resize
 
-            H, W = img.shape
+            S, H, W = stack.shape
             scale = float(np.random.uniform(0.85, 1.0))
             ch = max(16, int(round(H * scale)))
             cw = max(16, int(round(W * scale)))
             if ch < H and cw < W:
                 y0 = int(np.random.randint(0, H - ch + 1))
                 x0 = int(np.random.randint(0, W - cw + 1))
-                crop = img[y0:y0 + ch, x0:x0 + cw]
-                img = resize(
-                    crop,
-                    (H, W),
-                    order=1,
-                    preserve_range=True,
-                    anti_aliasing=False,
-                ).astype(np.float32)
-        return np.ascontiguousarray(img, dtype=np.float32)
+                cropped = stack[:, y0:y0 + ch, x0:x0 + cw]
+                out = np.empty((S, H, W), dtype=np.float32)
+                for s in range(S):
+                    out[s] = resize(
+                        cropped[s],
+                        (H, W),
+                        order=1,
+                        preserve_range=True,
+                        anti_aliasing=False,
+                    ).astype(np.float32)
+                stack = out
+        return np.ascontiguousarray(stack, dtype=np.float32)
 
     def __getitem__(self, idx: int) -> "torch.Tensor":
-        img = self._cache[idx].copy() if self._cache is not None else self._load_and_prep(self.paths[idx])
+        stack_paths, _ = self.samples[idx]
+        frames = []
+        for p in stack_paths:
+            rp = p.resolve()
+            if self._cache is not None:
+                frames.append(self._cache[rp].copy())
+            else:
+                frames.append(self._load_and_prep(rp))
+        stack = np.stack(frames, axis=0)
         if self.train:
-            img = self._augment(img)
-        return torch.from_numpy(img).unsqueeze(0)
+            stack = self._augment_stack(stack)
+        return torch.from_numpy(stack)

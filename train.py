@@ -22,10 +22,11 @@ from torch.utils.data import DataLoader
 from config import TrainConfig, add_repo_paths, resolve_gpu_batch_config
 from data_utils import (
     MicroscopyCleanDataset,
+    build_25d_inference_tensors,
+    build_neighbor_lookup,
     create_or_load_splits,
     map_samples_to_native,
     normalize_to_model,
-    resize_scarred_and_mask,
     to_grayscale_float,
 )
 from model import EMA, RestoraFlowSampler, build_model_from_config, compute_ot_cfm_loss
@@ -132,6 +133,8 @@ def save_unconditional_grid(
     device: torch.device,
     ode_steps: int,
     epoch: int,
+    stack_depth: int = 1,
+    stack_mode: str = "centered",
     seed: int = 999,
 ) -> None:
     samples = RestoraFlowSampler.sample_unconditional(
@@ -141,10 +144,11 @@ def save_unconditional_grid(
         device=device,
         ode_steps=ode_steps,
         seed=seed,
-    ).cpu().numpy()[:, 0]
+    ).cpu().numpy()
 
+    target_ch = (stack_depth // 2) if stack_mode == "centered" else (stack_depth - 1)
     fig, axes = plt.subplots(4, 4, figsize=(8, 8))
-    for ax, img in zip(axes.ravel(), samples):
+    for ax, img in zip(axes.ravel(), samples[:, target_ch]):
         ax.imshow((img + 1.0) * 0.5, cmap="gray", vmin=0.0, vmax=1.0)
         ax.axis("off")
     fig.suptitle(f"Unconditional Restora-Flow Samples (Epoch {epoch})", fontsize=11)
@@ -152,6 +156,24 @@ def save_unconditional_grid(
     out_path.parent.mkdir(parents=True, exist_ok=True)
     fig.savefig(out_path, dpi=120)
     plt.close(fig)
+
+    if stack_depth > 1:
+        n_seq = min(4, samples.shape[0])
+        fig2, axes2 = plt.subplots(n_seq, stack_depth, figsize=(2.4 * stack_depth, 2.4 * n_seq))
+        if n_seq == 1:
+            axes2 = axes2[None, :]
+        for r in range(n_seq):
+            for c in range(stack_depth):
+                ax = axes2[r, c]
+                ax.imshow((samples[r, c] + 1.0) * 0.5, cmap="gray", vmin=0.0, vmax=1.0)
+                if r == 0:
+                    lbl = f"t{c - target_ch:+d}" if c != target_ch else "t (target)"
+                    ax.set_title(lbl, fontsize=9)
+                ax.axis("off")
+        fig2.suptitle(f"Unconditional 2.5D Sequences (Epoch {epoch}, S={stack_depth})", fontsize=11)
+        fig2.tight_layout()
+        fig2.savefig(out_path.parent / f"uncond_25d_ep{epoch:04d}.png", dpi=120)
+        plt.close(fig2)
 
 
 @torch.no_grad()
@@ -173,12 +195,14 @@ def run_inpainting_validation(
         ("blobs", {"n_blobs": 80}),
         ("random_rows", {"fraction": 0.10}),
     ]
+    neighbor_lookup = build_neighbor_lookup(val_paths, cfg.stack_depth, cfg.stack_mode)
 
     metrics_list: List[Dict[str, float]] = []
     vis_rows = []
 
     for idx, p_str in enumerate(subset):
-        gt_orig = scar_kit.read_image(p_str)
+        p_res = Path(p_str).resolve()
+        gt_orig = scar_kit.read_image(p_res)
         gray_gt = to_grayscale_float(gt_orig)
         shape = gray_gt.shape
         damaged_mask = scar_kit.make_mask(shape, specs, seed=10_000 + idx)
@@ -186,7 +210,20 @@ def run_inpainting_validation(
 
         gray_scarred = to_grayscale_float(scarred_orig)
         norm_scarred, lo, hi = normalize_to_model(gray_scarred, damaged_mask=damaged_mask)
-        x_obs, keep_mask = resize_scarred_and_mask(norm_scarred, damaged_mask, cfg.image_size)
+
+        stack_paths, target_ch = neighbor_lookup[p_res]
+        norm_frames, damaged_masks = [], []
+        for c_idx, nb_path in enumerate(stack_paths):
+            if c_idx == target_ch:
+                norm_frames.append(norm_scarred)
+                damaged_masks.append(damaged_mask)
+            else:
+                nb_gray = to_grayscale_float(scar_kit.read_image(nb_path))
+                nb_norm, _, _ = normalize_to_model(nb_gray, damaged_mask=None)
+                norm_frames.append(nb_norm)
+                damaged_masks.append(np.zeros(nb_gray.shape, dtype=bool))
+
+        x_obs, keep_mask = build_25d_inference_tensors(norm_frames, damaged_masks, cfg.image_size)
 
         samples_model = RestoraFlowSampler.sample_inpaint_batch(
             ema_model,
@@ -198,6 +235,7 @@ def run_inpainting_validation(
             sample_batch_size=min(cfg.sample_batch_size, cfg.val_inpaint_samples),
             seed=20_000 + idx,
             clip_x1=cfg.clip_x1,
+            target_ch=target_ch,
         ).numpy()
 
         recon_native, std_native, _ = map_samples_to_native(
@@ -278,6 +316,8 @@ def parse_args() -> argparse.Namespace:
     ap.add_argument("--overwrite-splits", action="store_true")
 
     ap.add_argument("--image-size", type=int, default=d.image_size)
+    ap.add_argument("--stack-depth", type=int, default=d.stack_depth, help="2.5D temporal stack depth (1=2D, 3 or 5=2.5D)")
+    ap.add_argument("--stack-mode", choices=["centered", "causal"], default=d.stack_mode, help="2.5D window alignment")
     ap.add_argument("--epochs", type=int, default=d.epochs)
     ap.add_argument("--batch-size", default="auto", help="Batch size or 'auto' (scales to GPU VRAM)")
     ap.add_argument("--grad-accum", type=int, default=None, help="Gradient accumulation steps (auto when batch-size=auto)")
@@ -327,11 +367,20 @@ def main() -> None:
         grad_checkpoint=args.grad_checkpoint,
     )
 
+    if args.stack_depth < 1:
+        raise ValueError("--stack-depth must be >= 1")
+    if args.stack_depth > 1 and args.stack_mode == "centered" and args.stack_depth % 2 != 1:
+        raise ValueError("--stack-mode centered requires an odd --stack-depth (e.g. 3 or 5)")
+
     cfg = TrainConfig(
         images_dir=args.images_dir,
         out_dir=args.out_dir,
         splits_path=args.splits,
         image_size=args.image_size,
+        in_channels=args.stack_depth,
+        out_channels=args.stack_depth,
+        stack_depth=args.stack_depth,
+        stack_mode=args.stack_mode,
         epochs=args.epochs,
         batch_size=resolved_bs,
         grad_accum=resolved_accum,
@@ -406,6 +455,8 @@ def main() -> None:
         train=True,
         preload=cfg.preload_data,
         use_crop_aug=cfg.use_crop_aug,
+        stack_depth=cfg.stack_depth,
+        stack_mode=cfg.stack_mode,
     )
     val_ds = MicroscopyCleanDataset(
         val_paths,
@@ -413,6 +464,8 @@ def main() -> None:
         train=False,
         preload=cfg.preload_data,
         use_crop_aug=False,
+        stack_depth=cfg.stack_depth,
+        stack_mode=cfg.stack_mode,
     )
 
     pin = device.type == "cuda"
@@ -442,6 +495,7 @@ def main() -> None:
     eff_bs = cfg.batch_size * cfg.grad_accum
     print(
         f"Device: {device} [{gpu_info}] | Params: {n_params:,} | "
+        f"stack_depth={cfg.stack_depth} ({cfg.stack_mode}) | "
         f"batch_size={cfg.batch_size}, grad_accum={cfg.grad_accum} (effective={eff_bs}), "
         f"sample_bs={cfg.sample_batch_size}, grad_ckpt={cfg.grad_checkpoint} | "
         f"Train batches/epoch: {len(train_loader)}"
@@ -548,9 +602,9 @@ def main() -> None:
             running_loss += float(loss.item()) * bs
             running_items += bs
 
+        current_lr = float(optimizer.param_groups[0]["lr"])
         scheduler.step()
         train_loss = running_loss / max(1, running_items)
-        current_lr = float(optimizer.param_groups[0]["lr"])
 
         row: Dict[str, object] = {
             "epoch": epoch,
@@ -586,6 +640,8 @@ def main() -> None:
                 device,
                 ode_steps=min(cfg.ode_steps, 64),
                 epoch=epoch,
+                stack_depth=cfg.stack_depth,
+                stack_mode=cfg.stack_mode,
             )
 
         if is_inpaint_epoch:

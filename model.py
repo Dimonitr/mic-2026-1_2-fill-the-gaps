@@ -84,10 +84,11 @@ class ScaledTimeUNet(nn.Module):
 
 def build_model_from_config(cfg: dict, device: torch.device) -> ScaledTimeUNet:
     """Construct ScaledTimeUNet from a saved or active config dictionary."""
+    channels = int(cfg.get("stack_depth", cfg.get("in_channels", 1)))
     model = ScaledTimeUNet(
         image_size=int(cfg.get("image_size", 256)),
-        in_channels=int(cfg.get("in_channels", 1)),
-        out_channels=int(cfg.get("out_channels", 1)),
+        in_channels=channels,
+        out_channels=channels,
         model_channels=int(cfg.get("model_channels", 64)),
         num_res_blocks=int(cfg.get("num_res_blocks", 2)),
         channel_mult=str(cfg.get("channel_mult", "1,1,2,2,4,4")),
@@ -198,11 +199,16 @@ class RestoraFlowSampler:
         seed: Optional[int] = None,
     ) -> torch.Tensor:
         model.eval()
-        x = torch.randn((n_samples, 1, image_size, image_size), device=device)
+        in_channels = int(getattr(model, "in_channels", 1))
+        x = torch.randn((n_samples, in_channels, image_size, image_size), device=device)
         if seed is not None:
             gen = torch.Generator(device=x.device)
             gen.manual_seed(int(seed))
-            x = torch.randn((n_samples, 1, image_size, image_size), device=x.device, generator=gen)
+            x = torch.randn(
+                (n_samples, in_channels, image_size, image_size),
+                device=x.device,
+                generator=gen,
+            )
         ts = torch.linspace(0.0, 1.0, int(ode_steps) + 1, device=device)
         for idx in range(len(ts) - 1):
             t_cur = ts[idx]
@@ -223,16 +229,16 @@ class RestoraFlowSampler:
         sample_batch_size: int = 10,
         seed: Optional[int] = None,
         clip_x1: float = 1.5,
+        target_ch: Optional[int] = None,
     ) -> torch.Tensor:
         """
-        Generate `num_samples` stochastic inpainting realizations for a single image.
+        Generate `num_samples` stochastic inpainting realizations for a single 2D or 2.5D stack.
 
         Args:
-            x_obs:     (1, 1, H, W) normalized observed image in [-1, 1].
-            keep_mask: (1, 1, H, W) float mask where 1.0 = known pixel, 0.0 = missing.
-
-        Returns:
-            Tensor of shape (num_samples, H, W) in [-1, 1] on CPU.
+            x_obs:     (1, C, H, W) normalized observed image/stack in [-1, 1].
+            keep_mask: (1, C, H, W) float mask where 1.0 = known pixel, 0.0 = missing.
+            target_ch: if set, extract only channel `target_ch` -> shape (num_samples, H, W);
+                       otherwise return all channels -> shape (num_samples, C, H, W).
         """
         from generative_model.scheduler import get_schedule_jump
 
@@ -289,7 +295,10 @@ class RestoraFlowSampler:
 
             out_sample = out_sample.clamp(-1.0, 1.0)
             out_sample = mask_b * x_obs_b + (1.0 - mask_b) * out_sample
-            outputs.append(out_sample[:, 0].detach().cpu())
+            if target_ch is not None:
+                outputs.append(out_sample[:, target_ch].detach().cpu())
+            else:
+                outputs.append(out_sample.detach().cpu())
             remaining -= bs
 
         return torch.cat(outputs, dim=0)

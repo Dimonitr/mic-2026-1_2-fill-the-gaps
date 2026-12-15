@@ -29,9 +29,10 @@ from config import (
     resolve_gpu_batch_config,
 )
 from data_utils import (
+    build_25d_inference_tensors,
+    build_neighbor_lookup,
     map_samples_to_native,
     normalize_to_model,
-    resize_scarred_and_mask,
     to_grayscale_float,
 )
 from model import EMA, RestoraFlowSampler, build_model_from_config
@@ -74,6 +75,11 @@ def run_test_scarring(
     recipes: List[str],
     variants: int,
     seed: int,
+    scar_mode: str = "each",
+    scar_k: str = "1-3",
+    min_coverage: float = 0.05,
+    max_coverage: float = 0.50,
+    scar_pool: str = "",
 ) -> Path:
     if scarred_dir.exists():
         shutil.rmtree(scarred_dir)
@@ -83,14 +89,26 @@ def run_test_scarring(
         str(clean_dir),
         str(scarred_dir),
         "--mode",
-        "each",
+        scar_mode,
         "--variants",
         str(variants),
         "--seed",
         str(seed),
     ]
-    for r in recipes:
-        cmd.extend(["--recipe", r.strip()])
+    if scar_mode == "each":
+        for r in recipes:
+            cmd.extend(["--recipe", r.strip()])
+    elif scar_mode == "random":
+        cmd.extend([
+            "--k", str(scar_k),
+            "--min-coverage", str(min_coverage),
+            "--max-coverage", str(max_coverage),
+        ])
+        if scar_pool.strip():
+            cmd.extend(["--pool", scar_pool.strip()])
+    else:
+        raise ValueError(f"Unsupported scar_mode: {scar_mode!r}")
+
     print("Running scar.py:", " ".join(cmd), flush=True)
     subprocess.run(cmd, check=True)
     manifest = scarred_dir / "manifest.csv"
@@ -117,6 +135,7 @@ def run_probabilistic_inference(
     cfg: dict,
     manifest_path: Path,
     clean_dir: Path,
+    test_paths: List[str],
     recon_dir: Path,
     unc_dir: Path,
     draws_dir: Path,
@@ -126,6 +145,7 @@ def run_probabilistic_inference(
     correction_steps: int,
     sample_batch_size: int,
     base_seed: int,
+    neighbor_mode: str = "clean",
 ) -> None:
     import evaluate as eval_kit
     import scar as scar_kit
@@ -136,18 +156,33 @@ def run_probabilistic_inference(
 
     image_size = int(cfg.get("image_size", 256))
     clip_x1 = float(cfg.get("clip_x1", 1.5))
+    stack_depth = int(cfg.get("stack_depth", cfg.get("in_channels", 1)))
+    stack_mode = str(cfg.get("stack_mode", "centered"))
     manifest_base = manifest_path.parent
+
+    neighbor_lookup = build_neighbor_lookup(test_paths, stack_depth, stack_mode)
+    neighbor_by_name = {p.name: v for p, v in neighbor_lookup.items()}
 
     with open(manifest_path, newline="", encoding="utf-8") as fh:
         rows = list(csv.DictReader(fh))
 
+    manifest_by_key = {
+        (Path(r["source"]).name, r.get("label", ""), r.get("variant", "0")): r
+        for r in rows
+    }
+
     saved_draws_per_recipe: Dict[str, int] = {}
-    print(f"Running Restora-Flow inference on {len(rows)} scarred images (K={num_samples}, ode_steps={ode_steps})...")
+    print(
+        f"Running Restora-Flow inference on {len(rows)} scarred images "
+        f"(stack_depth={stack_depth} [{stack_mode}], neighbor_mode={neighbor_mode}, "
+        f"K={num_samples}, ode_steps={ode_steps})..."
+    )
 
     for idx, row in enumerate(rows):
         out_name = row["output"]
         stem = Path(out_name).stem
         label = row.get("label", "unknown")
+        variant = row.get("variant", "0")
 
         scarred_path = manifest_base / out_name
         mask_path = manifest_base / row["mask"]
@@ -159,7 +194,41 @@ def run_probabilistic_inference(
 
         gray_scarred = to_grayscale_float(scarred_orig)
         norm_scarred, lo, hi = normalize_to_model(gray_scarred, damaged_mask=damaged_mask)
-        x_obs, keep_mask = resize_scarred_and_mask(norm_scarred, damaged_mask, image_size)
+
+        stack_entry = neighbor_lookup.get(gt_path.resolve()) or neighbor_by_name.get(gt_path.name)
+        if stack_entry is None:
+            stack_paths, target_ch = [gt_path] * stack_depth, (stack_depth // 2 if stack_mode == "centered" else stack_depth - 1)
+        else:
+            stack_paths, target_ch = stack_entry
+
+        norm_frames, damaged_masks = [], []
+        for c_idx, nb_path in enumerate(stack_paths):
+            if c_idx == target_ch:
+                norm_frames.append(norm_scarred)
+                damaged_masks.append(damaged_mask)
+            elif neighbor_mode == "scarred":
+                nb_row = manifest_by_key.get((nb_path.name, label, variant))
+                if nb_row is not None:
+                    nb_sc = to_grayscale_float(scar_kit.read_image(manifest_base / nb_row["output"]))
+                    nb_mask = eval_kit.load_mask(manifest_base / nb_row["mask"], nb_sc.shape)
+                    nb_norm, _, _ = normalize_to_model(nb_sc, damaged_mask=nb_mask)
+                else:
+                    nb_gt = scar_kit.read_image(nb_path)
+                    nb_gray = to_grayscale_float(nb_gt)
+                    nb_rng = np.random.default_rng(base_seed + idx * 31 + c_idx)
+                    nb_specs = scar_kit.random_specs(nb_rng, k=(1, 3))
+                    nb_mask = scar_kit.make_mask(nb_gray.shape, nb_specs, seed=int(nb_rng.integers(2**31)))
+                    nb_sc = to_grayscale_float(scar_kit.apply_scar(nb_gt, nb_mask, fill="black"))
+                    nb_norm, _, _ = normalize_to_model(nb_sc, damaged_mask=nb_mask)
+                norm_frames.append(nb_norm)
+                damaged_masks.append(nb_mask)
+            else:
+                nb_gray = to_grayscale_float(scar_kit.read_image(nb_path))
+                nb_norm, _, _ = normalize_to_model(nb_gray, damaged_mask=None)
+                norm_frames.append(nb_norm)
+                damaged_masks.append(np.zeros(nb_gray.shape, dtype=bool))
+
+        x_obs, keep_mask = build_25d_inference_tensors(norm_frames, damaged_masks, image_size)
 
         samples_model = RestoraFlowSampler.sample_inpaint_batch(
             model,
@@ -171,6 +240,7 @@ def run_probabilistic_inference(
             sample_batch_size=sample_batch_size,
             seed=base_seed + idx * 1000,
             clip_x1=clip_x1,
+            target_ch=target_ch,
         ).numpy()
 
         recon_native, std_native, samples_native = map_samples_to_native(
@@ -316,13 +386,18 @@ def plot_unconditional_samples(
     device: torch.device,
     ode_steps: int,
     out_path: Path,
+    stack_depth: int = 1,
+    stack_mode: str = "centered",
     seed: int = 777,
 ) -> None:
     samples = RestoraFlowSampler.sample_unconditional(
         model, n_samples=16, image_size=image_size, device=device, ode_steps=ode_steps, seed=seed
-    ).cpu().numpy()[:, 0]
+    ).cpu().numpy()
+    target_ch = (stack_depth // 2) if stack_mode == "centered" else (stack_depth - 1)
+    target_ch = min(max(0, target_ch), samples.shape[1] - 1)
+
     fig, axes = plt.subplots(4, 4, figsize=(8, 8))
-    for ax, img in zip(axes.ravel(), samples):
+    for ax, img in zip(axes.ravel(), samples[:, target_ch]):
         ax.imshow((img + 1.0) * 0.5, cmap="gray", vmin=0.0, vmax=1.0)
         ax.axis("off")
     fig.suptitle(f"Unconditional Generated Microscopy Prior (ODE steps={ode_steps})", fontsize=11)
@@ -330,6 +405,25 @@ def plot_unconditional_samples(
     out_path.parent.mkdir(parents=True, exist_ok=True)
     fig.savefig(out_path, dpi=140)
     plt.close(fig)
+
+    if samples.shape[1] > 1:
+        n_seq = min(4, samples.shape[0])
+        S = samples.shape[1]
+        fig2, axes2 = plt.subplots(n_seq, S, figsize=(2.4 * S, 2.4 * n_seq))
+        if n_seq == 1:
+            axes2 = axes2[None, :]
+        for r in range(n_seq):
+            for c in range(S):
+                ax = axes2[r, c]
+                ax.imshow((samples[r, c] + 1.0) * 0.5, cmap="gray", vmin=0.0, vmax=1.0)
+                if r == 0:
+                    lbl = f"t{c - target_ch:+d}" if c != target_ch else "t (target)"
+                    ax.set_title(lbl, fontsize=9)
+                ax.axis("off")
+        fig2.suptitle(f"Unconditional 2.5D Sequences (ODE steps={ode_steps}, S={S})", fontsize=11)
+        fig2.tight_layout()
+        fig2.savefig(out_path.parent / "unconditional_25d_sequences.png", dpi=120)
+        plt.close(fig2)
 
 
 def plot_metrics_by_recipe(df: pd.DataFrame, out_path: Path) -> None:
@@ -347,14 +441,35 @@ def plot_metrics_by_recipe(df: pd.DataFrame, out_path: Path) -> None:
     recipes = sorted(df["label"].unique())
 
     fig, axes = plt.subplots(2, 3, figsize=(15, 8.5))
-    for ax, (col, ylabel) in zip(axes.ravel(), metrics):
-        data = [df.loc[df["label"] == r, col].dropna().values for r in recipes]
-        ax.boxplot(data, tick_labels=recipes, showmeans=True)
-        ax.set_title(ylabel, fontsize=10)
-        ax.tick_params(axis="x", rotation=25, labelsize=8)
-        ax.grid(axis="y", alpha=0.3)
+    if len(recipes) >= 2:
+        for ax, (col, ylabel) in zip(axes.ravel(), metrics):
+            data = [df.loc[df["label"] == r, col].dropna().values for r in recipes]
+            ax.boxplot(data, tick_labels=recipes, showmeans=True)
+            ax.set_title(ylabel, fontsize=10)
+            ax.tick_params(axis="x", rotation=25, labelsize=8)
+            ax.grid(axis="y", alpha=0.3)
+        fig.suptitle("Restora-Flow Inpainting Metrics Across Scar Recipes (Missing Pixels)", fontsize=12)
+    elif "missing_fraction" in df.columns and len(df) >= 4:
+        cov_pct = df["missing_fraction"] * 100.0
+        bins = pd.qcut(cov_pct, q=min(4, cov_pct.nunique()), duplicates="drop")
+        bin_labels = [f"{iv.left:.0f}-{iv.right:.0f}%" for iv in bins.cat.categories]
+        for ax, (col, ylabel) in zip(axes.ravel(), metrics):
+            data = [df.loc[bins == cat, col].dropna().values for cat in bins.cat.categories]
+            ax.boxplot(data, tick_labels=bin_labels, showmeans=True)
+            ax.set_title(ylabel, fontsize=10)
+            ax.set_xlabel("Missing Pixel Coverage (%)", fontsize=8)
+            ax.tick_params(axis="x", labelsize=8)
+            ax.grid(axis="y", alpha=0.3)
+        fig.suptitle("Restora-Flow Metrics by Missing Coverage (Random k=1-3 Scars)", fontsize=12)
+    else:
+        cov_pct = df["missing_fraction"] * 100.0 if "missing_fraction" in df.columns else np.arange(len(df))
+        for ax, (col, ylabel) in zip(axes.ravel(), metrics):
+            ax.scatter(cov_pct, df[col], alpha=0.8)
+            ax.set_title(ylabel, fontsize=10)
+            ax.set_xlabel("Missing Pixel Coverage (%)", fontsize=8)
+            ax.grid(alpha=0.3)
+        fig.suptitle("Restora-Flow Metrics vs. Missing Coverage", fontsize=12)
 
-    fig.suptitle("Restora-Flow Inpainting Metrics Across Scar Recipes (Missing Pixels)", fontsize=12)
     fig.tight_layout()
     out_path.parent.mkdir(parents=True, exist_ok=True)
     fig.savefig(out_path, dpi=140)
@@ -541,11 +656,17 @@ def parse_args() -> argparse.Namespace:
     ap.add_argument("--checkpoint", required=True, help="Path to trained checkpoint (.pt)")
     ap.add_argument("--splits", default=str(DEFAULT_SPLITS_PATH), help="Path to splits.json")
     ap.add_argument("--out-dir", required=True, help="Output directory for evaluation & plots")
+    ap.add_argument("--scar-mode", choices=["each", "random"], default="each", help="scar.py mode: named recipes ('each') or random 1-k combos ('random')")
     ap.add_argument(
         "--recipes",
         default=",".join(DEFAULT_TEST_RECIPES),
-        help="Comma-separated scar.py recipes to evaluate",
+        help="Comma-separated scar.py recipes to evaluate (used when --scar-mode each)",
     )
+    ap.add_argument("--scar-k", default="1-3", help="Number of scar methods combined in --scar-mode random")
+    ap.add_argument("--min-coverage", type=float, default=0.05, help="Min damaged pixel fraction in --scar-mode random")
+    ap.add_argument("--max-coverage", type=float, default=0.50, help="Max damaged pixel fraction in --scar-mode random")
+    ap.add_argument("--scar-pool", default="", help="Optional comma-separated scar method pool for --scar-mode random")
+    ap.add_argument("--neighbor-mode", choices=["clean", "scarred"], default="clean", help="2.5D neighbor frame conditioning mode")
     ap.add_argument("--variants", type=int, default=1, help="Scar variants per image per recipe")
     ap.add_argument("--scar-seed", type=int, default=2026, help="Seed passed to scar.py")
     ap.add_argument("--num-samples", type=int, default=10, help="K stochastic samples per scarred image")
@@ -601,13 +722,23 @@ def main() -> None:
         model, cfg = load_trained_model(ckpt_path, device, use_ema=not args.use_raw_weights)
         stage_test_images(test_paths, clean_dir)
         manifest_path = run_test_scarring(
-            clean_dir, scarred_dir, recipes, variants=args.variants, seed=args.scar_seed
+            clean_dir,
+            scarred_dir,
+            recipes,
+            variants=args.variants,
+            seed=args.scar_seed,
+            scar_mode=args.scar_mode,
+            scar_k=args.scar_k,
+            min_coverage=args.min_coverage,
+            max_coverage=args.max_coverage,
+            scar_pool=args.scar_pool,
         )
         run_probabilistic_inference(
             model=model,
             cfg=cfg,
             manifest_path=manifest_path,
             clean_dir=clean_dir,
+            test_paths=test_paths,
             recon_dir=recon_dir,
             unc_dir=unc_dir,
             draws_dir=draws_dir,
@@ -617,6 +748,7 @@ def main() -> None:
             correction_steps=args.correction_steps,
             sample_batch_size=sample_batch_size,
             base_seed=args.scar_seed + 50_000,
+            neighbor_mode=args.neighbor_mode,
         )
     else:
         if not manifest_path.exists():
@@ -641,6 +773,8 @@ def main() -> None:
             device=device,
             ode_steps=args.ode_steps,
             out_path=vis_dir / "unconditional_samples.png",
+            stack_depth=int(cfg.get("stack_depth", cfg.get("in_channels", 1))),
+            stack_mode=str(cfg.get("stack_mode", "centered")),
         )
 
     plot_metrics_by_recipe(df, vis_dir / "metrics_by_recipe.png")
