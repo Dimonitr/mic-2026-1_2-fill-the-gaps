@@ -5,7 +5,7 @@ from __future__ import annotations
 import sys
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
-from typing import List
+from typing import List, Optional, Tuple, Union
 
 
 MIC_ROOT = Path(
@@ -73,6 +73,8 @@ class TrainConfig:
 
     # Optimization & OT Flow Matching
     batch_size: int = 16
+    grad_accum: int = 1
+    grad_checkpoint: bool = False
     epochs: int = 1200
     lr: float = 1e-4
     weight_decay: float = 1e-4
@@ -102,3 +104,63 @@ class TrainConfig:
 
     def to_dict(self) -> dict:
         return asdict(self)
+
+
+def select_vram_tier(total_gb: float, grad_checkpoint: bool = False) -> Tuple[int, int, int]:
+    """
+    Choose (batch_size, grad_accum, sample_batch_size) calibrated to ~18.25 GB @ bs=16.
+    Keeps effective batch size >= 16 on 16 GB GPUs via grad_accum=2 and scales up on 32 GB+.
+    """
+    if not grad_checkpoint:
+        if total_gb < 18.0:
+            return 8, 2, 8
+        if total_gb < 28.0:
+            return 16, 1, 10
+        if total_gb < 44.0:
+            return 24, 1, 16
+        return 32, 1, 16
+
+    if total_gb < 18.0:
+        return 16, 1, 8
+    if total_gb < 28.0:
+        return 24, 1, 10
+    if total_gb < 44.0:
+        return 38, 1, 16
+    return 48, 1, 16
+
+
+def resolve_gpu_batch_config(
+    device,
+    batch_size: Union[str, int] = "auto",
+    grad_accum: Optional[int] = None,
+    sample_batch_size: Union[str, int] = "auto",
+    grad_checkpoint: bool = False,
+) -> Tuple[int, int, int, str]:
+    """Resolve 'auto' batch/accumulation settings based on the active GPU's VRAM."""
+    is_auto_bs = isinstance(batch_size, str) and batch_size.strip().lower() == "auto"
+    is_auto_sbs = isinstance(sample_batch_size, str) and sample_batch_size.strip().lower() == "auto"
+
+    if getattr(device, "type", "cpu") != "cuda":
+        auto_bs, auto_accum, auto_sbs = 4, 1, 4
+        gpu_info = "CPU"
+    else:
+        import torch
+
+        props = torch.cuda.get_device_properties(device)
+        total_gb = props.total_memory / (1024 ** 3)
+        auto_bs, auto_accum, auto_sbs = select_vram_tier(
+            total_gb, grad_checkpoint=grad_checkpoint
+        )
+        gpu_info = f"{props.name} ({total_gb:.2f} GB VRAM)"
+
+    resolved_bs = auto_bs if is_auto_bs else int(batch_size)
+    resolved_accum = (
+        int(grad_accum)
+        if grad_accum is not None
+        else (auto_accum if is_auto_bs else 1)
+    )
+    resolved_sbs = auto_sbs if is_auto_sbs else int(sample_batch_size)
+
+    if resolved_bs < 1 or resolved_accum < 1 or resolved_sbs < 1:
+        raise ValueError("batch_size, grad_accum, and sample_batch_size must be >= 1")
+    return resolved_bs, resolved_accum, resolved_sbs, gpu_info

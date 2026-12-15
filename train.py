@@ -19,7 +19,7 @@ import numpy as np
 import torch
 from torch.utils.data import DataLoader
 
-from config import TrainConfig, add_repo_paths
+from config import TrainConfig, add_repo_paths, resolve_gpu_batch_config
 from data_utils import (
     MicroscopyCleanDataset,
     create_or_load_splits,
@@ -279,7 +279,10 @@ def parse_args() -> argparse.Namespace:
 
     ap.add_argument("--image-size", type=int, default=d.image_size)
     ap.add_argument("--epochs", type=int, default=d.epochs)
-    ap.add_argument("--batch-size", type=int, default=d.batch_size)
+    ap.add_argument("--batch-size", default="auto", help="Batch size or 'auto' (scales to GPU VRAM)")
+    ap.add_argument("--grad-accum", type=int, default=None, help="Gradient accumulation steps (auto when batch-size=auto)")
+    ap.add_argument("--sample-batch-size", default="auto", help="Validation/eval sampling batch size or 'auto'")
+    ap.add_argument("--grad-checkpoint", action="store_true", help="Enable AMP-safe activation checkpointing")
     ap.add_argument("--lr", type=float, default=d.lr)
     ap.add_argument("--weight-decay", type=float, default=d.weight_decay)
     ap.add_argument("--warmup-epochs", type=int, default=d.warmup_epochs)
@@ -315,13 +318,24 @@ def parse_args() -> argparse.Namespace:
 
 def main() -> None:
     args = parse_args()
+    device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+    resolved_bs, resolved_accum, resolved_sbs, gpu_info = resolve_gpu_batch_config(
+        device=device,
+        batch_size=args.batch_size,
+        grad_accum=args.grad_accum,
+        sample_batch_size=args.sample_batch_size,
+        grad_checkpoint=args.grad_checkpoint,
+    )
+
     cfg = TrainConfig(
         images_dir=args.images_dir,
         out_dir=args.out_dir,
         splits_path=args.splits,
         image_size=args.image_size,
         epochs=args.epochs,
-        batch_size=args.batch_size,
+        batch_size=resolved_bs,
+        grad_accum=resolved_accum,
+        grad_checkpoint=args.grad_checkpoint,
         lr=args.lr,
         weight_decay=args.weight_decay,
         warmup_epochs=args.warmup_epochs,
@@ -343,6 +357,7 @@ def main() -> None:
         val_inpaint_samples=args.val_inpaint_samples,
         ode_steps=args.ode_steps,
         correction_steps=args.correction_steps,
+        sample_batch_size=resolved_sbs,
         amp=args.amp,
         num_workers=args.num_workers,
         seed=args.seed,
@@ -400,7 +415,6 @@ def main() -> None:
         use_crop_aug=False,
     )
 
-    device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
     pin = device.type == "cuda"
     train_loader = DataLoader(
         train_ds,
@@ -425,7 +439,13 @@ def main() -> None:
     ema = EMA(model, decay=cfg.ema_decay)
 
     n_params = sum(p.numel() for p in model.parameters())
-    print(f"Device: {device} | Model params: {n_params:,} | Train batches/epoch: {len(train_loader)}")
+    eff_bs = cfg.batch_size * cfg.grad_accum
+    print(
+        f"Device: {device} [{gpu_info}] | Params: {n_params:,} | "
+        f"batch_size={cfg.batch_size}, grad_accum={cfg.grad_accum} (effective={eff_bs}), "
+        f"sample_bs={cfg.sample_batch_size}, grad_ckpt={cfg.grad_checkpoint} | "
+        f"Train batches/epoch: {len(train_loader)}"
+    )
 
     optimizer = torch.optim.AdamW(
         model.parameters(), lr=cfg.lr, weight_decay=cfg.weight_decay
@@ -480,32 +500,50 @@ def main() -> None:
     ]
     history_csv = out_dir / "metrics_history.csv"
 
+    if device.type == "cuda":
+        torch.cuda.reset_peak_memory_stats(device)
+
+    n_train_batches = len(train_loader)
+    accum_steps = max(1, cfg.grad_accum)
+
     for epoch in range(start_epoch, cfg.epochs + 1):
         t0 = time.time()
         model.train()
         running_loss = 0.0
         running_items = 0
+        optimizer.zero_grad(set_to_none=True)
 
-        for x1 in train_loader:
+        for batch_idx, x1 in enumerate(train_loader):
             x1 = x1.to(device, non_blocking=True)
-            optimizer.zero_grad(set_to_none=True)
+            window_start = (batch_idx // accum_steps) * accum_steps
+            window_len = min(accum_steps, n_train_batches - window_start)
 
             with make_autocast(device, use_amp, amp_dtype):
                 loss = compute_ot_cfm_loss(model, x1, use_ot=cfg.use_ot)
+                scaled_loss = loss / float(window_len)
 
             if scaler.is_enabled():
-                scaler.scale(loss).backward()
-                scaler.unscale_(optimizer)
-                torch.nn.utils.clip_grad_norm_(model.parameters(), cfg.grad_clip)
-                scaler.step(optimizer)
-                scaler.update()
+                scaler.scale(scaled_loss).backward()
             else:
-                loss.backward()
-                torch.nn.utils.clip_grad_norm_(model.parameters(), cfg.grad_clip)
-                optimizer.step()
+                scaled_loss.backward()
 
-            ema.update(model)
-            global_step += 1
+            is_step_boundary = ((batch_idx + 1) % accum_steps == 0) or (
+                batch_idx + 1 == n_train_batches
+            )
+            if is_step_boundary:
+                if scaler.is_enabled():
+                    scaler.unscale_(optimizer)
+                    torch.nn.utils.clip_grad_norm_(model.parameters(), cfg.grad_clip)
+                    scaler.step(optimizer)
+                    scaler.update()
+                else:
+                    torch.nn.utils.clip_grad_norm_(model.parameters(), cfg.grad_clip)
+                    optimizer.step()
+
+                optimizer.zero_grad(set_to_none=True)
+                ema.update(model)
+                global_step += 1
+
             bs = x1.shape[0]
             running_loss += float(loss.item()) * bs
             running_items += bs
@@ -525,6 +563,8 @@ def main() -> None:
         is_inpaint_epoch = (epoch % cfg.inpaint_val_every == 0) or (epoch == cfg.epochs)
 
         if is_val_epoch or is_inpaint_epoch:
+            if device.type == "cuda":
+                torch.cuda.empty_cache()
             ema.copy_to(ema_model)
 
         if is_val_epoch:
@@ -581,6 +621,9 @@ def main() -> None:
                 f" SSIM={row['val_inpaint_SSIM']:.3f}"
                 f" unc_r={row['val_inpaint_uncertainty_vs_error_Pearson']}"
             )
+        if device.type == "cuda" and (epoch == start_epoch or is_inpaint_epoch):
+            peak_gb = torch.cuda.max_memory_allocated(device) / (1024 ** 3)
+            msg += f" | peak_VRAM={peak_gb:.2f}GB"
         print(msg, flush=True)
 
         if (epoch % cfg.save_every == 0) or (epoch == cfg.epochs):

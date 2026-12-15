@@ -32,6 +32,7 @@ set -u
 export OMP_NUM_THREADS="${SLURM_CPUS_PER_TASK:-4}"
 export MKL_NUM_THREADS="${SLURM_CPUS_PER_TASK:-4}"
 export PYTHONUNBUFFERED=1
+export PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True
 
 echo "=== Host: $(hostname) | JobID: ${SLURM_JOB_ID:-local} | Mode: ${MODE} ==="
 nvidia-smi || true
@@ -58,6 +59,8 @@ case "$MODE" in
         python -u train.py \
             --out-dir "$RUN_DIR" \
             --splits "${PIPELINE_DIR}/splits.json" \
+            --batch-size auto \
+            --sample-batch-size auto \
             "$@"
         ;;
     all)
@@ -67,6 +70,8 @@ case "$MODE" in
         python -u train.py \
             --out-dir "$RUN_DIR" \
             --splits "$SPLITS" \
+            --batch-size auto \
+            --sample-batch-size auto \
             "$@"
         CKPT="$(select_best_ckpt "$RUN_DIR")"
         echo "=== Evaluating & Visualizing checkpoint: $CKPT ==="
@@ -75,7 +80,7 @@ case "$MODE" in
             --splits "$SPLITS" \
             --out-dir "${RUN_DIR}/eval_test" \
             --num-samples 10 \
-            --sample-batch-size 10 \
+            --sample-batch-size auto \
             --ode-steps 64 \
             --correction-steps 1
         ;;
@@ -97,6 +102,7 @@ case "$MODE" in
             --checkpoint "$CKPT" \
             --splits "$SPLITS" \
             --out-dir "${RUN_DIR}/eval_test" \
+            --sample-batch-size auto \
             "$@"
         ;;
     *)

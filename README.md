@@ -20,6 +20,19 @@ Self-contained Optimal-Transport Flow Matching + Restora-Flow mask-guided probab
 - `evaluate_and_visualize.py`: Test scarring via `scar.py`, `K`-sample Restora-Flow inference, official `evaluate.py` scoring, per-recipe breakdowns, and calibration/diversity/panel plots.
 - `train_restora_flow.sbatch`: Slurm submission script for full-length jobs matching `../example_job.sbatch`.
 
+## VRAM-Adaptive Batch Sizing (`--batch-size auto`)
+
+`train.py` and `evaluate_and_visualize.py` automatically inspect `torch.cuda.get_device_properties()` and scale batch size, gradient accumulation, and sampling batch size to the GPU (calibrated to ~18.25 GB at `batch_size=16`):
+
+| GPU VRAM Tier | Default (`--batch-size auto`) | With `--grad-checkpoint` |
+|---|---|---|
+| `< 18 GB` (16 GB V100 `falcon3`) | `bs=8, grad_accum=2` (eff. 16), `sample_bs=8` | `bs=16, grad_accum=1`, `sample_bs=8` |
+| `18–28 GB` (24 GB GPU) | `bs=16, grad_accum=1`, `sample_bs=10` | `bs=24, grad_accum=1`, `sample_bs=10` |
+| `28–44 GB` (32 GB V100 / 40 GB A100) | `bs=24, grad_accum=1`, `sample_bs=16` | `bs=38, grad_accum=1`, `sample_bs=16` |
+| `>= 44 GB` (48 / 80 GB GPU) | `bs=32, grad_accum=1`, `sample_bs=16` | `bs=48, grad_accum=1`, `sample_bs=16` |
+
+You can always override manually with `--batch-size N --grad-accum M --sample-batch-size S` or add `--grad-checkpoint`.
+
 ## Interactive Testing on a Compute Node (CLI)
 
 Run directly in an interactive compute-node terminal session:
@@ -29,11 +42,18 @@ cd /gpfs/helios/projects/PerkinElmer/brightfield-to-fluorescence-translation/bf-
 module load any/python/3.8.3-conda
 conda activate hackathon
 
-# 1. Fast 2-epoch smoke test (training + online validation)
+# 1. Fast 2-epoch smoke test (auto-tunes batch size to the node's GPU VRAM)
 python -u train.py \
     --smoke-test \
     --out-dir runs/smoke_test \
     --splits runs/smoke_test/splits.json
+
+# Optional: test AMP-safe activation checkpointing on 16 GB or 32 GB V100
+python -u train.py \
+    --smoke-test \
+    --grad-checkpoint \
+    --out-dir runs/smoke_test_ckpt \
+    --splits runs/smoke_test_ckpt/splits.json
 
 # 2. Smoke-test evaluation & visualizations on 4 held-out test images
 python -u evaluate_and_visualize.py \
@@ -43,7 +63,7 @@ python -u evaluate_and_visualize.py \
     --recipes afm_scan,torn \
     --max-test-images 4 \
     --num-samples 4 \
-    --sample-batch-size 4 \
+    --sample-batch-size auto \
     --ode-steps 16
 ```
 

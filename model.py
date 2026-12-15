@@ -8,6 +8,7 @@ import numpy as np
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
+from torch.utils.checkpoint import checkpoint as torch_checkpoint
 
 from config import add_repo_paths
 
@@ -29,14 +30,16 @@ class ScaledTimeUNet(nn.Module):
         dropout: float = 0.1,
         use_scale_shift_norm: bool = True,
         num_heads: int = 4,
+        grad_checkpoint: bool = False,
     ) -> None:
         super().__init__()
-        from generative_model.modules import AttentionBlock
+        from generative_model.modules import AttentionBlock, ResBlock
         from generative_model.unet import create_model
 
         self.image_size = image_size
         self.in_channels = in_channels
         self.out_channels = out_channels
+        self.grad_checkpoint = bool(grad_checkpoint)
         self.unet = create_model(
             image_size=image_size,
             num_channels=model_channels,
@@ -55,6 +58,21 @@ class ScaledTimeUNet(nn.Module):
         for module in self.unet.modules():
             if isinstance(module, AttentionBlock) and not module.use_checkpoint:
                 module.forward = module._forward
+
+        if self.grad_checkpoint:
+            def _make_amp_ckpt_forward(mod: nn.Module):
+                orig_fn = mod._forward
+
+                def _wrapped(*args):
+                    if mod.training and torch.is_grad_enabled():
+                        return torch_checkpoint(orig_fn, *args, use_reentrant=False)
+                    return orig_fn(*args)
+
+                return _wrapped
+
+            for module in self.unet.modules():
+                if isinstance(module, (ResBlock, AttentionBlock)):
+                    module.forward = _make_amp_ckpt_forward(module)
 
     def forward(self, x: torch.Tensor, t: torch.Tensor) -> torch.Tensor:
         if t.ndim == 0:
@@ -77,6 +95,7 @@ def build_model_from_config(cfg: dict, device: torch.device) -> ScaledTimeUNet:
         dropout=float(cfg.get("dropout", 0.1)),
         use_scale_shift_norm=bool(cfg.get("use_scale_shift_norm", True)),
         num_heads=int(cfg.get("num_heads", 4)),
+        grad_checkpoint=bool(cfg.get("grad_checkpoint", False)),
     )
     return model.to(device)
 

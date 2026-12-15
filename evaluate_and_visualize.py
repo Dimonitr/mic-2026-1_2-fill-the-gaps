@@ -21,7 +21,13 @@ import tifffile
 import torch
 from scipy.special import erf
 
-from config import DEFAULT_SPLITS_PATH, DEFAULT_TEST_RECIPES, STARTER_KIT_DIR, add_repo_paths
+from config import (
+    DEFAULT_SPLITS_PATH,
+    DEFAULT_TEST_RECIPES,
+    STARTER_KIT_DIR,
+    add_repo_paths,
+    resolve_gpu_batch_config,
+)
 from data_utils import (
     map_samples_to_native,
     normalize_to_model,
@@ -545,7 +551,7 @@ def parse_args() -> argparse.Namespace:
     ap.add_argument("--num-samples", type=int, default=10, help="K stochastic samples per scarred image")
     ap.add_argument("--ode-steps", type=int, default=64, help="Restora-Flow ODE steps")
     ap.add_argument("--correction-steps", type=int, default=1, help="Restora-Flow correction jumps")
-    ap.add_argument("--sample-batch-size", type=int, default=10, help="Batch size for parallel K sampling")
+    ap.add_argument("--sample-batch-size", default="auto", help="Batch size for parallel K sampling or 'auto'")
     ap.add_argument("--max-test-images", type=int, default=None, help="Optional cap on held-out test images")
     ap.add_argument("--metrics-history", default=None, help="Optional metrics_history.csv for training curves")
     ap.add_argument("--use-raw-weights", action="store_true", help="Use raw model weights instead of EMA")
@@ -568,6 +574,15 @@ def main() -> None:
     vis_dir.mkdir(parents=True, exist_ok=True)
 
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+    _, _, resolved_sbs, gpu_info = resolve_gpu_batch_config(
+        device=device,
+        batch_size="auto",
+        sample_batch_size=args.sample_batch_size,
+    )
+    sample_batch_size = min(resolved_sbs, max(1, args.num_samples))
+    if device.type == "cuda":
+        torch.cuda.empty_cache()
+    print(f"Device: {device} [{gpu_info}] | sample_batch_size={sample_batch_size}")
     recipes = [r.strip() for r in args.recipes.split(",") if r.strip()]
 
     with open(args.splits, "r", encoding="utf-8") as fh:
@@ -600,7 +615,7 @@ def main() -> None:
             num_samples=args.num_samples,
             ode_steps=args.ode_steps,
             correction_steps=args.correction_steps,
-            sample_batch_size=args.sample_batch_size,
+            sample_batch_size=sample_batch_size,
             base_seed=args.scar_seed + 50_000,
         )
     else:
