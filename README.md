@@ -30,8 +30,8 @@ Self-contained Optimal-Transport Flow Matching + Restora-Flow mask-guided probab
 | `< 18 GB` (16 GB V100 `falcon3`) | `bs=8, grad_accum=2, t_rep=1, max_infer_bs=16` | `bs=16, grad_accum=1, t_rep=1, max_infer_bs=16` |
 | `18–28 GB` (24 GB GPU) | `bs=16, t_rep=1, max_infer_bs=32` | `bs=24, t_rep=1, max_infer_bs=32` |
 | `28–44 GB` (32 GB V100 / 40 GB A100) | `bs=24, t_rep=1, max_infer_bs=64` | `bs=38, t_rep=2, max_infer_bs=64` |
-| `44–100 GB` (48 / 80 GB GPU) | `bs=32, t_rep=2, max_infer_bs=128` | `bs=48, t_rep=2, max_infer_bs=128` |
-| `>= 100 GB` (180 GB B200) | `bs=64, t_rep=4 (256 fwd), max_infer_bs=256` | `bs=64, t_rep=4 (256 fwd), max_infer_bs=256` |
+| `44–100 GB` (48 / 80 GB GPU) | `bs=32, t_rep=1, max_infer_bs=128` | `bs=48, t_rep=2, max_infer_bs=128` |
+| `>= 100 GB` (180 GB B200) | `bs=64, t_rep=2 (128 fwd), max_infer_bs=256` | `bs=64, t_rep=4 (256 fwd), max_infer_bs=256` |
 
 You can always override manually with `--batch-size N --grad-accum M --t-repeats R --max-infer-batch B` or add `--compile`.
 

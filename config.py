@@ -153,8 +153,8 @@ def select_vram_speed_defaults(total_gb: float, grad_checkpoint: bool = False) -
     if total_gb < 44.0:
         return (2 if grad_checkpoint else 1), 64
     if total_gb < 100.0:
-        return 2, 128
-    return 4, 256
+        return (2 if grad_checkpoint else 1), 128
+    return (4 if grad_checkpoint else 2), 256
 
 
 def resolve_speed_config(
