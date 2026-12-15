@@ -31,6 +31,7 @@ class ScaledTimeUNet(nn.Module):
         num_heads: int = 4,
     ) -> None:
         super().__init__()
+        from generative_model.modules import AttentionBlock
         from generative_model.unet import create_model
 
         self.image_size = image_size
@@ -49,6 +50,11 @@ class ScaledTimeUNet(nn.Module):
             out_channels=out_channels,
             dims=2,
         )
+        # AttentionBlock.forward hardcodes checkpoint(..., True), whose custom backward
+        # does not preserve AMP autocast context and causes BFloat16/Float32 bias mismatches.
+        for module in self.unet.modules():
+            if isinstance(module, AttentionBlock) and not module.use_checkpoint:
+                module.forward = module._forward
 
     def forward(self, x: torch.Tensor, t: torch.Tensor) -> torch.Tensor:
         if t.ndim == 0:
