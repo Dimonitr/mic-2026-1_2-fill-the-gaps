@@ -219,6 +219,16 @@ def main():
     hist_path = out / "metrics_history.csv"
     fields = None
     run_loss, run_n, t_last = torch.zeros((), device=device), 0, time.time()
+    t_loop, step0 = time.time(), step
+
+    def eta_str():
+        # wall-clock rate since the loop started (includes validation and compile overhead)
+        done = step - step0
+        if done <= 0:
+            return "?"
+        sec = (time.time() - t_loop) / done * (a.steps - step)
+        h, rem = divmod(int(sec), 3600)
+        return f"{h}h{rem // 60:02d}m" if h else f"{rem // 60}m{rem % 60:02d}s"
     while step < a.steps:
         for x1, keep, ctx, ctx_m in train_loader:
             if step >= a.steps:
@@ -241,7 +251,7 @@ def main():
             if step % 100 == 0:
                 dt = time.time() - t_last
                 print(f"step {step:6d} | loss {float(run_loss) / run_n:.5f} | lr {sched.get_last_lr()[0]:.2e} | "
-                      f"{dt / 100:.3f} s/step", flush=True)
+                      f"{dt / 100:.3f} s/step | ETA {eta_str()}", flush=True)
                 t_last = time.time()
 
             if step % a.val_every == 0 or step == a.steps:
@@ -262,7 +272,7 @@ def main():
                 row = dict(step=step, train_loss=float(run_loss) / max(1, run_n), val_loss=vloss, **vm,
                            elapsed_min=(time.time() - t0) / 60)
                 print("[val] " + " | ".join(f"{k}={v:.4f}" if isinstance(v, float) else f"{k}={v}"
-                                            for k, v in row.items()), flush=True)
+                                            for k, v in row.items()) + f" | ETA {eta_str()}", flush=True)
                 if fields is None:
                     fields = list(row)
                     if a.resume is None or not hist_path.exists():
