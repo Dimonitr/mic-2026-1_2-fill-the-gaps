@@ -80,10 +80,11 @@ def build_val_items(val_paths: List[str], n_ctx: int, max_images: int, seed: int
 
 
 @torch.no_grad()
-def run_val_inpaint(model, items, gts, n_ctx, device, K=4, steps=16, use_amp=True):
+def run_val_inpaint(model, items, gts, n_ctx, device, K=4, steps=16, use_amp=True, norm_q=None):
     import evaluate as ev
 
-    out = run_items(model, items, n_ctx, K, device, ode_steps=steps, max_batch=256, seed=1, use_amp=use_amp)
+    out = run_items(model, items, n_ctx, K, device, ode_steps=steps, max_batch=256, seed=1, use_amp=use_amp,
+                    norm_q=norm_q)
     rows = []
     for it in items:
         s = out[it.key]
@@ -118,6 +119,8 @@ def parse_args():
     ap.add_argument("--p-ctx-fill", type=float, default=0.5)
     ap.add_argument("--p-ctx-same-mask", type=float, default=0.5,
                     help="Probability a partially measured context frame shares the target's damage pattern")
+    ap.add_argument("--norm-quantiles", default="0.005,0.995",
+                    help="Robust per-frame normalisation quantiles over measured pixels ('' = min/max)")
     ap.add_argument("--rot90", action="store_true", help="Enable transposition augmentation (off: scan lines are directional)")
     ap.add_argument("--dropout", type=float, default=0.1)
     ap.add_argument("--grad-checkpoint", action="store_true")
@@ -157,7 +160,8 @@ def main():
     bs = auto_batch_size(device, a.crop, a.grad_checkpoint) if str(a.batch_size) == "auto" else int(a.batch_size)
     if a.smoke_test:
         bs = min(bs, 8)
-    cfg = dict(vars(a), batch_size=bs, image_size=256, model_type="conditional_cfm", ctx_meas_encoding="tri",
+    norm_q = tuple(float(v) for v in a.norm_quantiles.split(",")) if a.norm_quantiles else None
+    cfg = dict(vars(a), batch_size=bs, norm_q=list(norm_q) if norm_q else None, image_size=256, model_type="conditional_cfm", ctx_meas_encoding="tri",
                model_channels=64, num_res_blocks=2, channel_mult="1,1,2,2,4,4",
                attention_resolutions="16,8", use_scale_shift_norm=True, num_heads=4)
     json.dump(cfg, open(out / "config.json", "w"), indent=2)
@@ -169,10 +173,10 @@ def main():
     masks = GPUMaskBuffer(device, a.crop, size=a.mask_buffer, num_workers=a.mask_workers, seed=a.seed)
     train_loader = CondTrainLoader(splits["train"], device, bs, crop=a.crop, n_ctx=a.n_ctx,
                                    p_ctx_drop=a.p_ctx_drop, p_ctx_clean=a.p_ctx_clean,
-                                   p_ctx_fill=a.p_ctx_fill, p_ctx_same_mask=a.p_ctx_same_mask,
+                                   p_ctx_fill=a.p_ctx_fill, p_ctx_same_mask=a.p_ctx_same_mask, norm_q=norm_q,
                                    allow_rot90=a.rot90, mask_buffer=masks)
     val_loader = CondTrainLoader(splits["val"], device, min(bs, 32), crop=a.crop, n_ctx=a.n_ctx,
-                                 mask_buffer=masks)
+                                 mask_buffer=masks, norm_q=norm_q)
     val_items, val_gts = build_val_items(splits["val"], a.n_ctx, a.val_images)
     print(f"[cond] data ready in {time.time() - t0:.1f}s: train={train_loader.n} val={val_loader.n} "
           f"val_inpaint_items={len(val_items)}", flush=True)
@@ -271,7 +275,7 @@ def main():
                                 vl += float(l) * b[0].shape[0]
                                 vn += b[0].shape[0]
                 vloss = vl / max(1, vn)
-                vm = run_val_inpaint(ema_model, val_items, val_gts, a.n_ctx, device, use_amp=a.amp)
+                vm = run_val_inpaint(ema_model, val_items, val_gts, a.n_ctx, device, use_amp=a.amp, norm_q=norm_q)
                 row = dict(step=step, train_loss=float(run_loss) / max(1, run_n), val_loss=vloss, **vm,
                            elapsed_min=(time.time() - t0) / 60)
                 print("[val] " + " | ".join(f"{k}={v:.4f}" if isinstance(v, float) else f"{k}={v}"

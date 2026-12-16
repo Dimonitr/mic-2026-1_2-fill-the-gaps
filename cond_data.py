@@ -187,18 +187,36 @@ def masked_minmax(x: torch.Tensor, measured: torch.Tensor) -> Tuple[torch.Tensor
     return lo, hi
 
 
-def normalize_measured(x: torch.Tensor, measured: torch.Tensor, clip: float = 3.0):
-    """Map measured range to [-1, 1]; returns (x_norm, lo, hi)."""
-    lo, hi = masked_minmax(x, measured)
+def masked_quantiles(x: torch.Tensor, measured: torch.Tensor, q: Tuple[float, float]):
+    """Per-sample (lo, hi) quantiles over measured pixels; falls back to all pixels if none measured."""
+    B = x.shape[0]
+    xf = x.reshape(B, -1).float()
+    mf = measured.reshape(B, -1).bool()
+    has = mf.any(dim=1, keepdim=True)
+    vals = torch.where(mf | ~has, xf, torch.full_like(xf, float("nan")))
+    qs = torch.nanquantile(vals, torch.tensor(q, device=x.device, dtype=xf.dtype), dim=1)  # (2, B)
+    return qs[0].to(x.dtype), qs[1].to(x.dtype)
+
+
+def normalize_measured(x: torch.Tensor, measured: torch.Tensor, clip: float = 3.0,
+                       q: Optional[Tuple[float, float]] = None):
+    """Map the measured intensity range to [-1, 1]; returns (x_norm, lo, hi).
+    q=None: min/max of measured pixels. q=(a, b): robust quantiles (e.g. (0.005, 0.995)), which
+    ignores the single exporter marker pixels at 0 / 65535 present in every image of this dataset."""
+    lo, hi = masked_minmax(x, measured) if q is None else masked_quantiles(x, measured, q)
     scale = (hi - lo).clamp_min(1e-6)
     xn = 2.0 * (x - lo[:, None, None]) / scale[:, None, None] - 1.0
     return xn.clamp(-clip, clip), lo, hi
 
 
-def normalize_measured_np(x: np.ndarray, measured: np.ndarray, clip: float = 3.0):
+def normalize_measured_np(x: np.ndarray, measured: np.ndarray, clip: float = 3.0,
+                          q: Optional[Tuple[float, float]] = None):
     m = measured.astype(bool)
     v = x[m] if m.any() else x.ravel()
-    lo, hi = float(v.min()), float(v.max())
+    if q is None:
+        lo, hi = float(v.min()), float(v.max())
+    else:
+        lo, hi = (float(t) for t in np.quantile(v, q))
     scale = max(hi - lo, 1e-6)
     return np.clip(2.0 * (x - lo) / scale - 1.0, -clip, clip).astype(np.float32), lo, hi
 
@@ -274,6 +292,7 @@ class CondTrainLoader:
         p_ctx_clean: float = 0.35,
         p_ctx_fill: float = 0.5,
         p_ctx_same_mask: float = 0.5,
+        norm_q: Optional[Tuple[float, float]] = None,
         allow_rot90: bool = False,
         mask_buffer: Optional[GPUMaskBuffer] = None,
     ) -> None:
@@ -286,6 +305,7 @@ class CondTrainLoader:
         self.p_ctx_clean = float(p_ctx_clean)
         self.p_ctx_fill = float(p_ctx_fill)
         self.p_ctx_same_mask = float(p_ctx_same_mask)
+        self.norm_q = tuple(norm_q) if norm_q else None
         self.allow_rot90 = bool(allow_rot90)
         self.masks = mask_buffer
 
@@ -369,7 +389,7 @@ class CondTrainLoader:
         use_fill = torch.rand(B * n, device=dev) < self.p_ctx_fill
         content = torch.where(meas, flat, torch.where(use_fill[:, None, None], fill, torch.zeros_like(flat)))
 
-        norm, _, _ = normalize_measured(content, meas)
+        norm, _, _ = normalize_measured(content, meas, q=self.norm_q)
         junk = (~meas) & (~use_fill[:, None, None])
         norm = torch.where(junk | drop[:, None, None], torch.zeros_like(norm), norm)
         code = torch.where(meas, torch.ones_like(norm),
@@ -406,7 +426,7 @@ class CondTrainLoader:
 
             miss = self.masks.sample(B)  # True = missing
             keep = ~miss
-            x1, _, _ = normalize_measured(tgt, keep)
+            x1, _, _ = normalize_measured(tgt, keep, q=self.norm_q)
             if self.n_ctx > 0:
                 ctx_n, ctx_m = self._degrade_context(ctx, avail, miss)
             else:

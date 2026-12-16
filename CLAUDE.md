@@ -207,7 +207,8 @@ Diagnostics were run on existing `eval_each` outputs (CPU only). The scripts are
 6. **Range clipping**: about 1.1% of `aborted_scan` GT missing pixels lie outside the known-pixel [lo, hi] range used for normalisation, and the sampler clamps to [-1, 1]. Minor.
 7. **Evaluation coverage gaps**: `undersampled_4x`, `structured_lines`, `stem_mixed` and `everything` are never evaluated. There is no per-subtype (SPM vs STEM) breakdown and no classical baseline (e.g. `skimage.restoration.inpaint_biharmonic`).
 8. **Mean vs sample realism trade-off**: a single posterior sample has a better `spectrum_error` (0.063 vs 0.073) and `distribution_distance` than the mean, but loses ~0.5 dB PSNR. The challenge scores "physical plausibility", so report both.
-9. RGB `tiff_256x256_c3` images have identical R=G=B channels (verified on all 41 train+test), so grayscale processing is lossless.
+9. **Exporter marker pixels break min/max normalisation (found 2026-12-16)**: every 16-bit image is pre-stretched so that exactly one pixel is 0 and one is 65535; in the dated PNGs the 65535 pixel is a marker at (0,0), while real content tops out near 40k (p99.9). Full-image min/max at inference compressed content vs. training crops (which rarely contain the corner) -> large PNG errors, especially with context. v2 now uses robust quantile normalisation over measured pixels (`--norm-quantiles 0.005,0.995`, default; stored as `norm_q` in the checkpoint config). On the min/max-trained step-12000 v2 model, switching inference alone to quantiles raised PNG aborted_scan from 17.4/23.3 to 25.1/28.0 dB (with context).
+10. RGB `tiff_256x256_c3` images have identical R=G=B channels (verified on all 41 train+test), so grayscale processing is lossless.
 
 ---
 

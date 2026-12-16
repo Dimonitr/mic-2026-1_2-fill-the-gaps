@@ -96,6 +96,8 @@ def main():
     ap.add_argument("--max-test-images", type=int, default=None)
     ap.add_argument("--save-draws", type=int, default=4, help="Store this many draws for the first images per recipe")
     ap.add_argument("--seed", type=int, default=0)
+    ap.add_argument("--norm-quantiles", default=None,
+                    help="Override normalisation: 'a,b' quantiles or '' for min/max (default: from checkpoint config)")
     ap.add_argument("--skip-inference", action="store_true")
     a = ap.parse_args()
 
@@ -127,6 +129,10 @@ def main():
         n_ctx = int(cfg.get("n_ctx", 2))
         # models trained before the tri-state context code used 0 for every unmeasured pixel
         est_code = 0.5 if cfg.get("ctx_meas_encoding") == "tri" else 0.0
+        norm_q = cfg.get("norm_q") or None
+        if a.norm_quantiles is not None:  # override (e.g. to test robust normalisation on old checkpoints)
+            norm_q = tuple(float(v) for v in a.norm_quantiles.split(",")) if a.norm_quantiles else None
+        print(f"normalisation: {'min/max' if norm_q is None else f'quantiles {norm_q}'}", flush=True)
         if a.compile:
             model = torch.compile(model)
         print(f"Loaded {a.checkpoint} (step {ck.get('global_step')}), n_ctx={n_ctx}, mode={a.context_mode}, "
@@ -192,7 +198,7 @@ def main():
                     continue
                 res = run_items(model, [make_item(x) for x in todo], n_ctx, a.num_samples, device,
                                 ode_steps=a.ode_steps, solver=a.solver, max_batch=a.max_infer_batch,
-                                seed=a.seed * 100003 + p, mc_dropout=a.mc_dropout, use_amp=a.amp, est_code=est_code)
+                                seed=a.seed * 100003 + p, mc_dropout=a.mc_dropout, use_amp=a.amp, est_code=est_code, norm_q=norm_q)
                 results.update(res)
                 samples_store.update(res)
                 # keep only the history window that future frames can still reference
@@ -205,7 +211,7 @@ def main():
                 part = recs[c0:c0 + chunk]
                 results.update(run_items(model, [make_item(x) for x in part], n_ctx, a.num_samples, device,
                                          ode_steps=a.ode_steps, solver=a.solver, max_batch=a.max_infer_batch,
-                                         seed=a.seed * 100003 + c0, mc_dropout=a.mc_dropout, use_amp=a.amp, est_code=est_code))
+                                         seed=a.seed * 100003 + c0, mc_dropout=a.mc_dropout, use_amp=a.amp, est_code=est_code, norm_q=norm_q))
                 print(f"  [{min(c0 + chunk, len(recs))}/{len(recs)}] {time.time() - t0:.1f}s", flush=True)
         dt = time.time() - t0
         print(f"Inference: {len(recs)} images in {dt:.1f}s ({len(recs) / max(dt, 1e-6):.2f} img/s)", flush=True)

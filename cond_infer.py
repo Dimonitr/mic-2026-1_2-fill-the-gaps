@@ -35,7 +35,7 @@ class InferItem:
     ctx: List[Optional[CtxSlot]] = field(default_factory=list)
 
 
-def _norm_ctx(slot: Optional[CtxSlot], K: int, H: int, W: int, est_code: float = 0.5):
+def _norm_ctx(slot: Optional[CtxSlot], K: int, H: int, W: int, est_code: float = 0.5, norm_q=None):
     """Per-trajectory normalised context (K, H, W) and measured code map (H, W), or (None, None).
     Code: 1 measured, `est_code` for filled estimates, 0 for junk (scar fill values)."""
     if slot is None or slot.frames.shape[-2:] != (H, W):
@@ -44,7 +44,7 @@ def _norm_ctx(slot: Optional[CtxSlot], K: int, H: int, W: int, est_code: float =
     frames = slot.frames if slot.frames.ndim == 3 else slot.frames[None]
     out = np.empty((frames.shape[0], H, W), np.float32)
     for k in range(frames.shape[0]):
-        n, _, _ = normalize_measured_np(frames[k], meas)
+        n, _, _ = normalize_measured_np(frames[k], meas, q=norm_q)
         if not slot.filled:
             n = np.where(meas, n, 0.0)
         out[k] = n
@@ -69,6 +69,7 @@ def run_items(
     use_amp: bool = True,
     channels_last: bool = True,
     est_code: float = 0.5,
+    norm_q: Optional[Tuple[float, float]] = None,
 ) -> Dict[Any, np.ndarray]:
     """Returns {item.key: (K, H, W) float32 native-intensity samples (measured pixels exact)}."""
     K = int(num_samples)
@@ -79,9 +80,9 @@ def run_items(
     def _cond(it: InferItem):
         H, W = it.y.shape
         keep = (~it.miss).astype(np.float32)
-        yn, lo, hi = normalize_measured_np(it.y, ~it.miss)
+        yn, lo, hi = normalize_measured_np(it.y, ~it.miss, q=norm_q)
         slots = (list(it.ctx) + [None] * n_ctx)[:n_ctx]
-        normed = [_norm_ctx(s, K, H, W, est_code) for s in slots]
+        normed = [_norm_ctx(s, K, H, W, est_code, norm_q) for s in slots]
         per_traj = [build_condition(yn, keep, [None if c is None else c[k] for c, _ in normed],
                                     [m for _, m in normed]) for k in range(K)]
         return torch.stack(per_traj, 0), lo, hi  # (K, C, H, W)
