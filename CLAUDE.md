@@ -93,6 +93,19 @@ The collaborator's diffusion baseline uses:
 | `train_restora_flow.sbatch` | Full-length Slurm batch wrapper supporting modes `all`, `train`, and `eval` (`--partition=gpu`, `--gres=gpu:tesla:1`, `--mem=48G`, `-t 24:00:00`, `-A revvity`). |
 | `README.md` | Quickstart usage, VRAM table, and CLI examples. |
 
+### Mask-conditional causal pipeline (v2, branch `feature/conditional-cfm`)
+| File | Key Symbols & Responsibilities |
+| :--- | :--- |
+| `cond_data.py` | `sample_training_mask()` (mixture of `scar.random_specs`, named `RECIPES`, sparse line-undersampling patterns; coverage 0.02–0.92), `MaskStream` + `GPUMaskBuffer` (CPU scar.py workers -> GPU ring buffer), `causal_context_index()` (t-1..t-n, `None` at sequence start — never duplicates the target), `CondTrainLoader` (native frames on GPU, random native crops, flips only by default, measured-pixel normalisation, context degradation: drop / clean / scarred-zero-holes / blurred+noisy fill), `pad_to_multiple()`, `build_condition()`. |
+| `cond_model.py` | `build_cond_model()` (UNet with `3 + 2*n_ctx` inputs `[x_t, y*keep, keep, ctx.., meas..]`, 1 output), `init_from_unconditional()` (warm start: x_t and output copy the prior's target channel, conditioning inputs zero-initialised, so step 0 == prior exactly; verified), `compute_cond_cfm_loss()` (independent coupling, no minibatch OT; weight 1 on missing, `known_weight` on measured px), `sample_conditional()` (Euler/Heun, optional MC dropout), `load_cond_model()`. |
+| `cond_infer.py` | `CtxSlot`, `InferItem`, `run_items()` (native-resolution batched K-sample inference, shape buckets, reflect padding to multiples of 32, per-trajectory context for recursive mode), `to_native_layout()`. |
+| `train_cond.py` | Step-based training (default 20k steps, crop 192, auto batch size by VRAM), EMA, val FM loss + val inpainting (5 recipes, scarred-context) -> `best_val_psnr.pt`, `best_val_loss.pt`, `latest.pt`, `final.pt`, `metrics_history.csv`. |
+| `evaluate_cond.py` | Scar test/val split with `scar.py`, inference with `--context-mode none|scarred|recursive|oracle`, float32 `reconstructions/` (K-mean), `samples/` (one draw), `uncertainties/` (K-std), official `evaluate.py` on mean and on sample, `summary_by_recipe[_sample].csv`, `summary_by_subtype[_sample].csv`. Default recipes = all 10 `scar.RECIPES`. |
+| `calibrate.py` | Scalar std multiplier α fitted on a **val** eval dir (mean per-image cov90 = 0.90), applied to a test eval dir -> `uncertainties_cal/`, `evaluation_cal.csv`, `calibration.json`. Works for v1 and v2 eval dirs. |
+| `baselines.py` | CPU baselines on an eval dir's scarred set: `biharmonic`, `prev_scarred` (causal, as-acquired previous frame + linear fit), `prev_clean` (oracle previous frame). |
+
+Recursive mode = realistic deployment: frame t is conditioned on the model's own reconstructions of t-1..t-n; trajectory k uses trajectory k of the previous frames (particle-style), so upstream uncertainty propagates. `oracle` (clean previous frames) is an upper bound only. Clean *future* frames are never used in v2.
+
 ### Auto VRAM Tiers (`config.py`)
 Calibrated to ~18.25 GB VRAM at `batch_size=16, grad_checkpoint=False`:
 
@@ -260,7 +273,44 @@ python -u evaluate_and_visualize.py \
 
 ---
 
+### v2 mask-conditional causal model (B200, interactive)
+```bash
+# smoke test (~1-2 min)
+python -u train_cond.py --smoke-test --init-from runs/restora_flow_2d_strict/checkpoints/best_val_loss.pt \
+    --out-dir runs/cond_smoke
+
+# full training (20k steps, warm start from the 2D prior; ~1 h expected)
+python -u train_cond.py --init-from runs/restora_flow_2d_strict/checkpoints/best_val_loss.pt \
+    --n-ctx 2 --compile --out-dir runs/cond_causal_c2
+
+# test evaluation in all context modes (same deterministic scarred set: --scar-seed 2026)
+for MODE in none scarred recursive oracle; do
+  python -u evaluate_cond.py --checkpoint runs/cond_causal_c2/checkpoints/best_val_psnr.pt \
+      --context-mode $MODE --num-samples 16 --ode-steps 32 --max-infer-batch 512 \
+      --out-dir runs/cond_causal_c2/eval_test_$MODE
+done
+
+# combined random 1-3 scars (collaborator protocol), recursive
+python -u evaluate_cond.py --checkpoint runs/cond_causal_c2/checkpoints/best_val_psnr.pt \
+    --context-mode recursive --scar-mode random --scar-k 1-3 --variants 3 --recipes "" \
+    --num-samples 16 --max-infer-batch 512 --out-dir runs/cond_causal_c2/eval_random_k1_3_recursive
+
+# calibration: val outputs -> alpha -> applied to test
+python -u evaluate_cond.py --checkpoint runs/cond_causal_c2/checkpoints/best_val_psnr.pt --split val \
+    --context-mode recursive --variants 3 --num-samples 16 --max-infer-batch 512 \
+    --out-dir runs/cond_causal_c2/eval_val_recursive
+python -u calibrate.py --val-dir runs/cond_causal_c2/eval_val_recursive --test-dir runs/cond_causal_c2/eval_test_recursive
+
+# learning-free baselines (CPU; run on a compute node)
+python -u baselines.py --eval-dir runs/cond_causal_c2/eval_test_recursive --workers 16
+```
+
 ## 8. Implementation Plan (revised 2026-12-16 after the code review; see Section 6b)
+
+### Status (2026-12-16)
+- **Implemented, not yet run on GPU** (branch `feature/conditional-cfm`): P0.1 leak fix in `evaluate_and_visualize.py` (boundary duplicate -> fully unknown channel); P0.3/P0.4 via `evaluate_cond.py` (all 10 recipes, subtype breakdown, sample-vs-mean, float32 outputs) and `baselines.py`; P1.1 `calibrate.py`; P2 + P3 merged into the v2 mask-conditional causal model at native resolution (`train_cond.py`, flips-only aug by default, `--rot90` to ablate), including recursive (deployment-realistic) inference. MC-dropout flag available for P1.3.
+- CPU checks passed: warm start reproduces the prior exactly, gradients reach the conditioning channels, measured pixels are exact after inference, end-to-end recursive eval + calibration + baselines run on a 3-frame subset.
+- Decision (user, 2026-12-16): 2.5D must be causal/recursive (t-1..t-n, using our own reconstructions); clean future frames are unrealistic. Mask-conditional training is the main line.
 
 ### P0 — Correctness and evaluation protocol (inference/eval only, no retraining)
 1. **Fix the boundary self-leak**: when a clamped neighbour index equals the target, mark that channel fully unknown (`keep=0`) at inference, and apply the same rule in training ("neighbour dropout"). Do *not* duplicate the target. Re-run 2.5D evals and replace the Section 5 2.5D numbers.

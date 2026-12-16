@@ -227,6 +227,12 @@ def run_probabilistic_inference(
                 if c_idx == target_ch_val:
                     norm_frames.append(norm_scarred)
                     damaged_masks.append(damaged_mask)
+                elif Path(nb_path).resolve() == gt_path.resolve():
+                    # Sequence boundary: build_stack_indices clamped this neighbour onto the
+                    # target frame itself. Never feed the (clean) target as context; mark the
+                    # channel fully unknown so the generative prior marginalises over it.
+                    norm_frames.append(np.zeros_like(norm_scarred))
+                    damaged_masks.append(np.ones(damaged_mask.shape, dtype=bool))
                 elif neighbor_mode == "scarred":
                     nb_row = manifest_by_key.get((nb_path.name, label, variant))
                     if nb_row is not None:

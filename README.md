@@ -98,3 +98,15 @@ sbatch train_restora_flow.sbatch eval runs/restora_flow_v1/checkpoints/best_val_
   - `test_scarred/` (`manifest.csv`, `masks/`), `reconstructions/`, `uncertainties/`
   - `evaluation.csv`, `evaluation_summary.txt`, `evaluation_by_recipe.csv`
   - `visualizations/`: `training_curves.png`, `unconditional_samples.png`, `metrics_by_recipe.png`, `uncertainty_calibration.png`, `inpainting_panels/`, `sample_diversity/`
+
+## v2: Mask-Conditional Causal Flow Matching (native resolution)
+
+A second pipeline (`cond_*.py`, `train_cond.py`, `evaluate_cond.py`) trains a **mask-conditional** flow-matching model. Its input is `[x_t, y*keep, keep, previous frames, their measured maps]`. Masks are generated on the fly with the starter-kit `scar.py`, and the model is warm-started from the unconditional prior. It runs at **native resolution**, with no 256² resizing.
+
+Temporal context is **causal** (t-1, t-2). The deployment-realistic mode is `--context-mode recursive`: each frame is conditioned on the model's own reconstructions of the previous frames, and each of the K trajectories carries its own history, so earlier uncertainty propagates forward. Other modes are `none` (single frame), `scarred` (previous frames as acquired) and `oracle` (clean previous frames, upper bound only).
+
+Supporting tools:
+- `calibrate.py` fits a std multiplier on validation outputs.
+- `baselines.py` provides biharmonic and previous-frame reference baselines.
+
+See `CLAUDE.md` §4 and §7 for the details and the copy-paste commands.
