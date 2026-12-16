@@ -6,6 +6,7 @@ reconstructed by:
   single     the conditional model with no temporal context (single-frame / 2D use)
   recursive  the conditional model conditioned on its own reconstructions of frames t-1, t-2
              (every frame in a sequence is damaged with the same family / fraction)
+  oracle     the conditional model conditioned on the clean (undamaged) frames t-1, t-2 (upper bound)
   biharmonic skimage.restoration.inpaint_biharmonic (classical interpolation baseline, CPU)
 
 Metrics are computed with the official starter-kit `evaluate.compute_metrics` (missing pixels).
@@ -219,7 +220,7 @@ def main():
             print(f"biharmonic done in {time.time() - t1:.1f}s", flush=True)
 
     # ---------------- model ----------------
-    mods = [m for m in methods if m in ("single", "recursive")]
+    mods = [m for m in methods if m in ("single", "recursive", "oracle")]
     if not mods:
         return
     from cond_model import load_cond_model
@@ -255,6 +256,27 @@ def main():
                             seed=zlib.crc32(f"single{g}".encode()), **kw)
             _append(csv_path, score("single", res, [g])[g])
             print(f"single {g}: {time.time() - t1:.1f}s", flush=True)
+
+    if "oracle" in mods:
+        if n_ctx == 0:
+            raise SystemExit("oracle needs a model with context frames (n_ctx > 0)")
+        ones = {}
+        for g in [g for g in groups if ("oracle", g[0], round(g[1], 4)) not in done]:
+            t1 = time.time()
+            its = []
+            for p in paths:
+                ctx = []
+                for q in ctx_idx[p]:
+                    if q is None or q not in gts or gts[q].shape != gts[p].shape:
+                        ctx.append(None)
+                        continue
+                    if gts[q].shape not in ones:
+                        ones[gts[q].shape] = np.ones(gts[q].shape, bool)
+                    ctx.append(CtxSlot(gts[q], ones[gts[q].shape], filled=False))
+                its.append(item(g, p, ctx))
+            res = run_items(model, its, n_ctx, a.num_samples, device, seed=zlib.crc32(f"oracle{g}".encode()), **kw)
+            _append(csv_path, score("oracle", res, [g])[g])
+            print(f"oracle {g}: {time.time() - t1:.1f}s", flush=True)
 
     if "recursive" in mods:
         todo = [g for g in groups if ("recursive", g[0], round(g[1], 4)) not in done]

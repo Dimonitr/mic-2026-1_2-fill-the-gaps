@@ -46,8 +46,9 @@ def auto_batch_size(device: torch.device, crop: int, grad_checkpoint: bool) -> i
     return 2
 
 
-def build_val_items(val_paths: List[str], n_ctx: int, max_images: int, seed: int = 777):
-    """Fixed validation inpainting items: recipe masks + scarred previous frames as context."""
+def build_val_items(val_paths: List[str], n_ctx: int, max_images: int, seed: int = 777, ctx_mode: str = "scarred"):
+    """Fixed validation inpainting items: recipe masks + previous frames as context
+    (ctx_mode "scarred": damaged with the same recipe; "clean": undamaged)."""
     import scar
 
     ctx_idx = causal_context_index(val_paths, n_ctx)
@@ -70,6 +71,9 @@ def build_val_items(val_paths: List[str], n_ctx: int, max_images: int, seed: int
                 g = load_gray(q)
                 if g.shape != gt.shape:
                     ctx.append(None)
+                    continue
+                if ctx_mode == "clean":
+                    ctx.append(CtxSlot(g.astype(np.float32), np.ones(g.shape, bool), filled=False))
                     continue
                 m = scar.make_mask(g.shape, scar.RECIPES[r], seed=s + 101 * (j + 1))
                 ctx.append(CtxSlot(np.where(m, 0.0, g).astype(np.float32), ~m, filled=False))
@@ -103,6 +107,10 @@ def parse_args():
     ap.add_argument("--splits", default=str(DEFAULT_SPLITS_PATH))
     ap.add_argument("--init-from", default=None, help="Unconditional Restora-Flow checkpoint for warm start")
     ap.add_argument("--resume", default=None)
+    ap.add_argument("--finetune-from", default=None,
+                    help="Conditional checkpoint (same n_ctx) to start from: EMA weights, fresh optimizer/schedule")
+    ap.add_argument("--val-context", default="scarred", choices=["scarred", "clean"],
+                    help="Context given to the validation inpainting items (select 'clean' for an oracle-context model)")
     ap.add_argument("--n-ctx", type=int, default=2, help="Number of causal context frames (0 = pure 2D)")
     ap.add_argument("--crop", type=int, default=192)
     ap.add_argument("--steps", type=int, default=20000)
@@ -177,12 +185,20 @@ def main():
                                    allow_rot90=a.rot90, mask_buffer=masks)
     val_loader = CondTrainLoader(splits["val"], device, min(bs, 32), crop=a.crop, n_ctx=a.n_ctx,
                                  mask_buffer=masks, norm_q=norm_q)
-    val_items, val_gts = build_val_items(splits["val"], a.n_ctx, a.val_images)
+    val_items, val_gts = build_val_items(splits["val"], a.n_ctx, a.val_images, ctx_mode=a.val_context)
     print(f"[cond] data ready in {time.time() - t0:.1f}s: train={train_loader.n} val={val_loader.n} "
           f"val_inpaint_items={len(val_items)}", flush=True)
 
     model = build_cond_model(cfg, device)
-    if a.init_from and not a.resume:
+    if a.finetune_from and not a.resume:
+        from cond_model import load_cond_model
+        src, src_cfg, _ = load_cond_model(a.finetune_from, device, use_ema=True)
+        if int(src_cfg.get("n_ctx", -1)) != a.n_ctx:
+            raise SystemExit(f"--finetune-from has n_ctx={src_cfg.get('n_ctx')}, but --n-ctx={a.n_ctx}")
+        model.load_state_dict(src.state_dict())
+        del src
+        print(f"[cond] fine-tuning from {a.finetune_from} (EMA weights, step {src_cfg.get('steps')})", flush=True)
+    elif a.init_from and not a.resume:
         print("[cond]", init_from_unconditional(model, a.init_from), flush=True)
     ema_model = build_cond_model(cfg, device)
     ema_model.load_state_dict(model.state_dict())
