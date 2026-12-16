@@ -184,6 +184,18 @@ Evaluated on held-out dates (`2020-06-04`, `2022-04-19`, `2022-04-26`) with `ode
 5. **Unpushed `main` Branch**:
    - `origin/main` is behind local `main` (and `CLAUDE.md` commits). Always remind the user to run `git push origin main dev` after commits.
 
+### 6b. Issues found in the 2026-12-16 review (OPEN — see Section 8 for the fixes)
+Diagnostics were run on existing `eval_each` outputs (CPU only). The scripts are not in the repo.
+1. **Self-leak at sequence boundaries (2.5D, `--neighbor-mode clean`)**: `build_stack_indices` clamps indices, so for the first or last frame of a sequence, and for every frame of a length-1 sequence, a "neighbour" channel *is the target frame itself*. In clean mode it is loaded from the **clean GT**. This affects **11/64 test images** under `centered s3`. These are hard images: 2D scores 34.1 dB on them vs 37.1 dB on the rest. The 2.5D-vs-2D gap is +1.8 dB on non-leaked frames and +2.7 dB on leaked ones (per-recipe `eval_each`), so the leak inflates the headline numbers moderately. Even so, the 2.5D clean-neighbour numbers in Section 5 are not leak-free, and the protocol must be fixed.
+2. **Mask resize discards measured pixels**: `resize_scarred_and_mask` (`dmg_f > 0.25`) marks many known rows as missing when 200×300 images are upsampled to 256 rows. Model-grid missing fraction vs native: `undersampled_2x` 0.50 → **0.75**, `afm_scan` 0.17 → 0.24, `pixel_dropouts` 0.09 → 0.13. On 300×200 images the model is effectively solving a harder problem than the real one.
+3. **Resize round-trip ceiling**: the clean GT taken to 256² and back scores only ~46–47 dB on missing pixels (52 dB on `aborted_scan`). This caps the small-mask recipes, where the model is at ~40 dB. It is also anisotropic (×1.28 vertically, ×0.85 horizontally).
+4. **The samples share a common bias (root cause of under-coverage)**: the K=16 mean beats a single posterior sample by only **~0.5 dB** (2D: 36.58 vs 36.06). For a calibrated posterior the gap would be ~3 dB. So the sample spread covers only about a third of the RMS error. Required scalar std multiplier for mean cov90 = 0.90: **α≈2.4 (2D), α≈1.9 (2.5D)**. A single α leaves per-recipe miscalibration: at α=2 on 2.5D, `aborted_scan` is 0.85 and the small-mask recipes are 0.95. uint8 rounding of reconstructions costs only ~0.03 coverage.
+5. **Temporal redundancy is very high**: a learning-free "copy neighbour average + linear intensity fit" baseline scores `aborted_scan` 37.2 dB and `torn` 34.2 dB. That beats 2D Restora-Flow (32.5 / 30.5) and explains most of the 2.5D gain on large gaps. Always report this baseline.
+6. **Range clipping**: about 1.1% of `aborted_scan` GT missing pixels lie outside the known-pixel [lo, hi] range used for normalisation, and the sampler clamps to [-1, 1]. Minor.
+7. **Evaluation coverage gaps**: `undersampled_4x`, `structured_lines`, `stem_mixed` and `everything` are never evaluated. There is no per-subtype (SPM vs STEM) breakdown and no classical baseline (e.g. `skimage.restoration.inpaint_biharmonic`).
+8. **Mean vs sample realism trade-off**: a single posterior sample has a better `spectrum_error` (0.063 vs 0.073) and `distribution_distance` than the mean, but loses ~0.5 dB PSNR. The challenge scores "physical plausibility", so report both.
+9. RGB `tiff_256x256_c3` images have identical R=G=B channels (verified on all 41 train+test), so grayscale processing is lossless.
+
 ---
 
 ## 7. Copy-Pasteable B200 CLI Commands
@@ -248,17 +260,35 @@ python -u evaluate_and_visualize.py \
 
 ---
 
-## 8. Prioritized Next Steps / Open Research Ideas
+## 8. Implementation Plan (revised 2026-12-16 after the code review; see Section 6b)
 
-1. **Post-Hoc Uncertainty Calibration (`coverage_90 -> 0.90`)**:
-   - Fit a scalar (or per-recipe / missing-fraction-conditioned) std multiplier $\alpha$ on validation (`val`) residuals $|y - \hat{\mu}| / \hat{\sigma}$ so empirical 90% Gaussian interval coverage hits `0.90` without hurting PSNR/SSIM.
-2. **2.5D Architecture & Scan-Prediction Ablations**:
-   - Train & evaluate **`stack_depth=5` (`centered`)** (`runs/restora_flow_25d_s5`) to test whether wider temporal context improves `torn` and `undersampled_2x` further without hurting `pixel_dropouts`/`detector_dust`.
-   - Train & evaluate **`stack_depth=3` (`causal`)** (`runs/restora_flow_25d_s3_causal`) specifically for online/causal scan prediction (`aborted_scan` when future frames are unavailable).
-3. **Zero-Retraining Inference Sweeps**:
-   - Sweep `--correction-steps` (`C = 1, 2, 4, 8`), `--ode-steps` (`32, 64, 128`), and `--num-samples` (`K = 16, 32`) on `restora_flow_25d_s3` to chart accuracy/uncertainty vs runtime.
-   - Compare `best_val_loss.pt` and `final.pt` against `best_val_psnr.pt` (`best_val_loss.pt` peaked near ep 980–1020 vs `best_val_psnr.pt` at ep 600 for 2D strict).
-4. **Adaptive 2D + 2.5D Ensembling**:
-   - Combine 2D Restora-Flow (stronger on sparse single-frame masks: `pixel_dropouts`, `afm_scan`, `detector_dust`) with 2.5D Restora-Flow (dominant on structured/large gaps: `aborted_scan`, `torn`, `undersampled_2x`) — e.g. via uncertainty-weighted pixelwise blending or a lightweight validation-calibrated selector.
-5. **Collaborator Benchmark Comparison**:
-   - Compare `restora_flow_2d_strict/eval_random_k1_3` and `restora_flow_25d_s3/eval_random_k1_3` directly against the collaborator's diffusion baseline on the shared strict whole-date splits.
+### P0 — Correctness and evaluation protocol (inference/eval only, no retraining)
+1. **Fix the boundary self-leak**: when a clamped neighbour index equals the target, mark that channel fully unknown (`keep=0`) at inference, and apply the same rule in training ("neighbour dropout"). Do *not* duplicate the target. Re-run 2.5D evals and replace the Section 5 2.5D numbers.
+2. **Make scarred / causal neighbours the primary 2.5D protocol.** Clean centred neighbours use the clean future frame `t+1`; report that setting only as an upper bound.
+3. **Broaden evaluation**: add `undersampled_4x`, `structured_lines`, `stem_mixed` and `everything`; break results down per subtype (SPM 300×200 vs 256² / STEM); add learning-free baselines (copy-neighbour + linear fit, `skimage` biharmonic); report a single posterior sample alongside the mean for the realism metrics.
+4. Optionally save float32 reconstructions (`evaluate.py` accepts `.npy` and float `.tif`) to remove uint8 rounding from both error and coverage.
+
+### P1 — Uncertainty calibration (fit on `val`, never `test`)
+1. **Baseline**: a scalar std multiplier α, chosen so the mean per-image `coverage_90` on scarred `val` images equals 0.90 (expected α ≈ 1.9–2.4). This fixes average coverage only. `uncertainty_vs_error_Pearson` does not change under scaling or offset.
+2. **Feature-conditioned calibration**: σ_cal = f(sample std, distance to nearest known pixel, gap/run width, missing fraction, local known-pixel gradient energy), fitted with a Gaussian NLL or quantile loss on `val` scars (many variants per image). Then apply split-conformal on a held-out part of `val` so coverage is guaranteed. This one targets both coverage per recipe and `unc_r`.
+3. **Fix the source (sample diversity)**: add epistemic spread through MC dropout (the model already has `dropout=0.1`), checkpoint/seed ensembles, and stochastic (SDE/noise-injected) sampling. Measure the "mean-vs-sample PSNR gap" diagnostic (target ≈ 3 dB) alongside cov90.
+
+### P2 — Native-resolution model (retrain)
+- Remove the 256² resize: run the fully convolutional UNet at native size with reflect-padding to a multiple of 32 (e.g. 200×300 → 224×320). Train on random crops or padded tiles. This removes the known-pixel loss (P0 issue 2), the anisotropic stretch and the ~47 dB round-trip ceiling. Quick test first: run the existing checkpoints padded at native size with no retraining.
+- Ablate `rot90` augmentation (flips only): SPM scan lines are direction-specific, and rot90 mixes row and column statistics.
+- Allow a slightly wider output clamp (±1.2) or robust percentile normalisation for out-of-range gaps.
+
+### P3 — Mask-conditional flow matching (largest expected accuracy gain)
+- The test mask families are known (`scar.py`). Train a conditional CFM: input = [x_t, y·keep, keep (+ neighbour frames and their masks)], with masks generated on the fly via `scar.random_specs` / `make_mask` as the starter kit recommends. Initialise from the unconditional checkpoint with zero-initialised extra input channels.
+- Compare against zero-shot Restora-Flow at equal NFE. It should also need far fewer ODE steps and handle scarred or causal neighbours natively.
+
+### P4 — Challenge deliverables not yet addressed
+1. **Fewest-lines / skipping-pattern study**: rate-distortion curves (PSNR, SSIM, cov90 vs fraction of measured lines) for `regular_rows` (2×/4×/8×), `random_rows` (10–90%), `fibonacci`, `geometric` and `pixel_runs`.
+2. **Next-frame adaptive line selection**: train `stack_depth=3, causal`. Given frames t-2 and t-1 (plus optional pilot rows of t), draw K samples of frame t, compute per-row predictive variance, measure the top-variance rows under a line budget, and inpaint the rest. Compare against regular/random skipping at the same budget. This is the "predict which lines can be skipped" requirement.
+3. **STEM lattice plausibility**: per-subtype `spectrum_error`, and optional FFT-domain or periodicity priors for STEM.
+
+### P5 — Lower priority / deferred
+- 2D + 2.5D ensembling (may be subsumed by P2/P3).
+- `stack_depth=5` centred (only after the P0 leak fix; temporal redundancy is already high).
+- ODE-step and correction-step sweeps; checkpoint choice (`best_val_psnr` uses only 8 val images × 4 samples, so selection is noisy).
+- Comparison with the collaborator diffusion baseline on the shared splits (needs the P0 leak fix first).
