@@ -120,6 +120,11 @@ def parse_args():
     ap.add_argument("--dropout", type=float, default=0.1)
     ap.add_argument("--grad-checkpoint", action="store_true")
     ap.add_argument("--compile", action="store_true")
+    ap.add_argument("--compile-mode", default="default",
+                    help="torch.compile mode: default | max-autotune-no-cudagraphs | max-autotune")
+    ap.add_argument("--benchmark-bs", default="",
+                    help="Comma list of batch sizes: time --benchmark-steps steps for each, print throughput, exit")
+    ap.add_argument("--benchmark-steps", type=int, default=60)
     ap.add_argument("--no-amp", dest="amp", action="store_false", default=True)
     ap.add_argument("--mask-workers", type=int, default=8)
     ap.add_argument("--mask-buffer", type=int, default=4096)
@@ -138,6 +143,11 @@ def main():
         a.warmup_steps = 10
     set_seed(a.seed)
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+    torch.backends.cuda.matmul.allow_tf32 = True
+    torch.backends.cudnn.allow_tf32 = True
+    torch.backends.cudnn.benchmark = True
+    if a.benchmark_bs:
+        return benchmark(a, device)
     out = Path(a.out_dir)
     (out / "checkpoints").mkdir(parents=True, exist_ok=True)
 
@@ -170,7 +180,8 @@ def main():
     ema_model = build_cond_model(cfg, device)
     ema_model.load_state_dict(model.state_dict())
     ema = EMA(model, decay=a.ema_decay)
-    opt = torch.optim.AdamW(model.parameters(), lr=a.lr, weight_decay=a.weight_decay)
+    opt = torch.optim.AdamW(model.parameters(), lr=a.lr, weight_decay=a.weight_decay,
+                            fused=device.type == "cuda")
 
     def lr_at(step):
         if step < a.warmup_steps:
@@ -195,7 +206,7 @@ def main():
     train_model = model
     if a.compile:
         try:
-            train_model = torch.compile(model)
+            train_model = torch.compile(model, mode=a.compile_mode)
         except Exception as exc:  # noqa: BLE001
             print(f"[warn] torch.compile failed: {exc}")
     amp_dtype = torch.bfloat16
@@ -207,7 +218,7 @@ def main():
 
     hist_path = out / "metrics_history.csv"
     fields = None
-    run_loss, run_n, t_last = 0.0, 0, time.time()
+    run_loss, run_n, t_last = torch.zeros((), device=device), 0, time.time()
     while step < a.steps:
         for x1, keep, ctx, ctx_m in train_loader:
             if step >= a.steps:
@@ -224,12 +235,12 @@ def main():
             ema.update(model)
             masks.refresh(2)
             step += 1
-            run_loss += float(loss.detach())
+            run_loss += loss.detach()  # stays on GPU: no host sync per step
             run_n += 1
 
             if step % 100 == 0:
                 dt = time.time() - t_last
-                print(f"step {step:6d} | loss {run_loss / run_n:.5f} | lr {sched.get_last_lr()[0]:.2e} | "
+                print(f"step {step:6d} | loss {float(run_loss) / run_n:.5f} | lr {sched.get_last_lr()[0]:.2e} | "
                       f"{dt / 100:.3f} s/step", flush=True)
                 t_last = time.time()
 
@@ -248,7 +259,7 @@ def main():
                                 vn += b[0].shape[0]
                 vloss = vl / max(1, vn)
                 vm = run_val_inpaint(ema_model, val_items, val_gts, a.n_ctx, device, use_amp=a.amp)
-                row = dict(step=step, train_loss=run_loss / max(1, run_n), val_loss=vloss, **vm,
+                row = dict(step=step, train_loss=float(run_loss) / max(1, run_n), val_loss=vloss, **vm,
                            elapsed_min=(time.time() - t0) / 60)
                 print("[val] " + " | ".join(f"{k}={v:.4f}" if isinstance(v, float) else f"{k}={v}"
                                             for k, v in row.items()), flush=True)
@@ -265,12 +276,53 @@ def main():
                 if vloss < best_loss:
                     best_loss = vloss
                     save("best_val_loss.pt")
-                run_loss, run_n = 0.0, 0
+                run_loss, run_n = torch.zeros((), device=device), 0
             if step % a.save_every == 0:
                 save("latest.pt")
     save("final.pt")
     save("latest.pt")
     print(f"[cond] done in {(time.time() - t0) / 60:.1f} min | best val PSNR {best_psnr:.3f} | best val loss {best_loss:.5f}")
+
+
+def benchmark(a, device):
+    """Throughput vs batch size on the current GPU (compiled, AMP, real data + masks)."""
+    splits = create_or_load_splits(IMAGES_DIR, a.splits)["splits"]
+    cfg = dict(n_ctx=a.n_ctx, dropout=a.dropout, grad_checkpoint=a.grad_checkpoint)
+    masks = GPUMaskBuffer(device, a.crop, size=a.mask_buffer, num_workers=a.mask_workers, seed=a.seed)
+    print(f"{'bs':>5} {'t_rep':>5} {'s/step':>8} {'crops/s':>9} {'peak_GB':>8}", flush=True)
+    for bs in [int(b) for b in a.benchmark_bs.split(",") if b]:
+        torch.cuda.empty_cache()
+        torch.cuda.reset_peak_memory_stats(device)
+        model = build_cond_model(cfg, device).to(memory_format=torch.channels_last)
+        ema = EMA(model, decay=a.ema_decay)
+        opt = torch.optim.AdamW(model.parameters(), lr=a.lr, fused=True)
+        tm = torch.compile(model, mode=a.compile_mode) if a.compile else model
+        loader = CondTrainLoader(splits["train"], device, bs, crop=a.crop, n_ctx=a.n_ctx, mask_buffer=masks)
+        it, n, t0 = None, 0, None
+        try:
+            while n < a.benchmark_steps + 15:
+                for x1, keep, ctx, ctx_m in loader:
+                    if n == 15:  # exclude compile / warm-up
+                        torch.cuda.synchronize()
+                        t0 = time.time()
+                    with make_autocast(device, a.amp, torch.bfloat16):
+                        loss = compute_cond_cfm_loss(tm, x1, keep, ctx, ctx_m, t_repeats=a.t_repeats, channels_last=True)
+                    opt.zero_grad(set_to_none=True)
+                    loss.backward()
+                    opt.step()
+                    ema.update(model)
+                    masks.refresh(2)
+                    n += 1
+                    if n >= a.benchmark_steps + 15:
+                        break
+            torch.cuda.synchronize()
+            dt = (time.time() - t0) / a.benchmark_steps
+            print(f"{bs:5d} {a.t_repeats:5d} {dt:8.3f} {bs * a.t_repeats / dt:9.1f} "
+                  f"{torch.cuda.max_memory_allocated(device) / 1024 ** 3:8.1f}", flush=True)
+        except torch.OutOfMemoryError:
+            print(f"{bs:5d} {a.t_repeats:5d}      OOM", flush=True)
+        del model, ema, opt, tm, loader
+        torch._dynamo.reset()
 
 
 if __name__ == "__main__":

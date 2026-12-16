@@ -111,7 +111,7 @@ class GPUMaskBuffer:
         self.crop = int(crop)
         self.loader = iter(DataLoader(MaskStream(crop, chunk, seed), batch_size=None,
                                       num_workers=max(0, int(num_workers)),
-                                      persistent_workers=num_workers > 0,
+                                      persistent_workers=num_workers > 0, pin_memory=torch.cuda.is_available(),
                                       prefetch_factor=4 if num_workers > 0 else None))
         self.buf = torch.empty((self.size, crop, crop), dtype=torch.bool, device=device)
         self.ptr = 0

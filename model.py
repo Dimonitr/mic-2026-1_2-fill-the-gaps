@@ -118,9 +118,16 @@ class EMA:
         self.step += 1
         decay = min(self.base_decay, (1.0 + self.step) / (10.0 + self.step))
         with torch.no_grad():
-            for k, v in model.state_dict().items():
-                if k in self.shadow:
-                    self.shadow[k].mul_(decay).add_(v.detach(), alpha=1.0 - decay)
+            live = model.state_dict()
+            shadows, currents = [], []
+            for k, sv in self.shadow.items():
+                v = live.get(k)
+                if v is not None:
+                    shadows.append(sv)
+                    currents.append(v.detach().to(sv.dtype))
+            if shadows:
+                # one fused multi-tensor kernel instead of ~900 small launches per step
+                torch._foreach_lerp_(shadows, currents, 1.0 - decay)
 
     def copy_to(self, target_model: nn.Module) -> None:
         target_state = target_model.state_dict()
