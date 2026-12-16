@@ -70,11 +70,15 @@ def make_family_mask(family: str, shape, target: float, seed: int) -> np.ndarray
     import scar
 
     if family == "regular_rows":
+        # Offset uniform over the whole interval, so every row is equally likely to be missing. This matters:
+        # row 0 of the .gwy TIFF exports is an artefact (differs from row 1 by ~19 % of the range vs ~1 % between
+        # interior rows) and the PNGs carry a marker pixel at (0, 0); a fixed offset would always (or never) drop it.
         if target <= 0.5:
-            spec = [("regular_rows", {"interval": max(2, int(round(1 / target))), "offset": seed % 2})]
+            iv = max(2, int(round(1 / target)))
+            spec = [("regular_rows", {"interval": iv, "offset": seed % iv})]
         else:
-            spec = [("regular_rows", {"interval": max(2, int(round(1 / (1 - target)))), "keep_every": True,
-                                      "offset": seed % 2})]
+            iv = max(2, int(round(1 / (1 - target))))
+            spec = [("regular_rows", {"interval": iv, "keep_every": True, "offset": seed % iv})]
         return scar.make_mask(shape, spec, seed=seed)
     if family == "random_rows":
         return scar.make_mask(shape, [("random_rows", {"fraction": target})], seed=seed)
