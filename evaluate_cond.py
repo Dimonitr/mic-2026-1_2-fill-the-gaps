@@ -125,6 +125,8 @@ def main():
         device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
         model, cfg, ck = load_cond_model(a.checkpoint, device, use_ema=not a.use_raw_weights)
         n_ctx = int(cfg.get("n_ctx", 2))
+        # models trained before the tri-state context code used 0 for every unmeasured pixel
+        est_code = 0.5 if cfg.get("ctx_meas_encoding") == "tri" else 0.0
         if a.compile:
             model = torch.compile(model)
         print(f"Loaded {a.checkpoint} (step {ck.get('global_step')}), n_ctx={n_ctx}, mode={a.context_mode}, "
@@ -190,7 +192,7 @@ def main():
                     continue
                 res = run_items(model, [make_item(x) for x in todo], n_ctx, a.num_samples, device,
                                 ode_steps=a.ode_steps, solver=a.solver, max_batch=a.max_infer_batch,
-                                seed=a.seed * 100003 + p, mc_dropout=a.mc_dropout, use_amp=a.amp)
+                                seed=a.seed * 100003 + p, mc_dropout=a.mc_dropout, use_amp=a.amp, est_code=est_code)
                 results.update(res)
                 samples_store.update(res)
                 # keep only the history window that future frames can still reference
@@ -203,7 +205,7 @@ def main():
                 part = recs[c0:c0 + chunk]
                 results.update(run_items(model, [make_item(x) for x in part], n_ctx, a.num_samples, device,
                                          ode_steps=a.ode_steps, solver=a.solver, max_batch=a.max_infer_batch,
-                                         seed=a.seed * 100003 + c0, mc_dropout=a.mc_dropout, use_amp=a.amp))
+                                         seed=a.seed * 100003 + c0, mc_dropout=a.mc_dropout, use_amp=a.amp, est_code=est_code))
                 print(f"  [{min(c0 + chunk, len(recs))}/{len(recs)}] {time.time() - t0:.1f}s", flush=True)
         dt = time.time() - t0
         print(f"Inference: {len(recs)} images in {dt:.1f}s ({len(recs) / max(dt, 1e-6):.2f} img/s)", flush=True)

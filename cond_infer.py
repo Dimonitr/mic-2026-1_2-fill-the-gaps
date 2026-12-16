@@ -35,8 +35,9 @@ class InferItem:
     ctx: List[Optional[CtxSlot]] = field(default_factory=list)
 
 
-def _norm_ctx(slot: Optional[CtxSlot], K: int, H: int, W: int):
-    """Return per-trajectory normalised context (K, H, W) and measured map (H, W), or (None, None)."""
+def _norm_ctx(slot: Optional[CtxSlot], K: int, H: int, W: int, est_code: float = 0.5):
+    """Per-trajectory normalised context (K, H, W) and measured code map (H, W), or (None, None).
+    Code: 1 measured, `est_code` for filled estimates, 0 for junk (scar fill values)."""
     if slot is None or slot.frames.shape[-2:] != (H, W):
         return None, None
     meas = slot.measured.astype(bool)
@@ -49,7 +50,8 @@ def _norm_ctx(slot: Optional[CtxSlot], K: int, H: int, W: int):
         out[k] = n
     if out.shape[0] == 1 and K > 1:
         out = np.broadcast_to(out, (K, H, W))
-    return out, meas
+    code = np.where(meas, 1.0, est_code if slot.filled else 0.0).astype(np.float32)
+    return out, code
 
 
 @torch.no_grad()
@@ -66,6 +68,7 @@ def run_items(
     mc_dropout: bool = False,
     use_amp: bool = True,
     channels_last: bool = True,
+    est_code: float = 0.5,
 ) -> Dict[Any, np.ndarray]:
     """Returns {item.key: (K, H, W) float32 native-intensity samples (measured pixels exact)}."""
     K = int(num_samples)
@@ -78,7 +81,7 @@ def run_items(
         keep = (~it.miss).astype(np.float32)
         yn, lo, hi = normalize_measured_np(it.y, ~it.miss)
         slots = (list(it.ctx) + [None] * n_ctx)[:n_ctx]
-        normed = [_norm_ctx(s, K, H, W) for s in slots]
+        normed = [_norm_ctx(s, K, H, W, est_code) for s in slots]
         per_traj = [build_condition(yn, keep, [None if c is None else c[k] for c, _ in normed],
                                     [m for _, m in normed]) for k in range(K)]
         return torch.stack(per_traj, 0), lo, hi  # (K, C, H, W)

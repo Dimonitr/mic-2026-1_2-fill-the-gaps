@@ -226,6 +226,33 @@ def _gaussian_blur(x: torch.Tensor, sigma: torch.Tensor, max_ks: int = 13) -> to
 # GPU training batch builder
 # ----------------------------------------------------------------------------
 
+def push_pull_fill(x: torch.Tensor, meas: torch.Tensor, min_den: float = 0.02) -> torch.Tensor:
+    """
+    No-leak interpolation of unmeasured pixels from measured ones (normalised-convolution pyramid).
+    x, meas: (N, H, W); meas in {0, 1}. Each pixel takes the finest pyramid level whose local
+    measured fraction exceeds `min_den`. Measured pixels are returned unchanged.
+    """
+    N, H, W = x.shape
+    num, den = (x * meas)[:, None], meas[:, None].float()
+    out = torch.zeros_like(x)
+    done = meas.bool().clone()
+    out = torch.where(done, x, out)
+    while True:
+        e_den = F.interpolate(den, size=(H, W), mode="bilinear", align_corners=False)[:, 0]
+        e_num = F.interpolate(num, size=(H, W), mode="bilinear", align_corners=False)[:, 0]
+        ok = (e_den > min_den) & ~done
+        out = torch.where(ok, e_num / e_den.clamp_min(1e-6), out)
+        done = done | ok
+        if bool(done.all()) or min(num.shape[-2:]) <= 2:
+            break
+        num = F.avg_pool2d(num, 2, ceil_mode=True)
+        den = F.avg_pool2d(den, 2, ceil_mode=True)
+    if not bool(done.all()):  # frames with no measured pixels at all
+        mean = (x * meas).sum((1, 2)) / meas.sum((1, 2)).clamp_min(1.0)
+        out = torch.where(done, out, mean[:, None, None].expand_as(out))
+    return out
+
+
 class CondTrainLoader:
     """
     Stores all native frames of a split on GPU (zero-padded to a common canvas) and builds
@@ -233,7 +260,7 @@ class CondTrainLoader:
         x1        (B, 1, c, c)   clean target crop, normalised by its measured pixels
         keep      (B, 1, c, c)   1 = measured, 0 = missing (scar.py masks)
         ctx       (B, n, c, c)   context frames t-1..t-n (normalised by their measured pixels)
-        ctx_meas  (B, n, c, c)   per-pixel measured map of each context frame (0 if unavailable)
+        ctx_meas  (B, n, c, c)   per-pixel code: 1 measured, 0.5 estimated (filled), 0 junk/unavailable
     """
 
     def __init__(
@@ -246,6 +273,7 @@ class CondTrainLoader:
         p_ctx_drop: float = 0.15,
         p_ctx_clean: float = 0.35,
         p_ctx_fill: float = 0.5,
+        p_ctx_same_mask: float = 0.5,
         allow_rot90: bool = False,
         mask_buffer: Optional[GPUMaskBuffer] = None,
     ) -> None:
@@ -257,6 +285,7 @@ class CondTrainLoader:
         self.p_ctx_drop = float(p_ctx_drop)
         self.p_ctx_clean = float(p_ctx_clean)
         self.p_ctx_fill = float(p_ctx_fill)
+        self.p_ctx_same_mask = float(p_ctx_same_mask)
         self.allow_rot90 = bool(allow_rot90)
         self.masks = mask_buffer
 
@@ -296,37 +325,57 @@ class CondTrainLoader:
         cols = (x0[:, None] + ar)[:, None, :]
         return self.frames[idx.clamp_min(0)[:, None, None], rows, cols]
 
-    def _degrade_context(self, ctx: torch.Tensor, avail: torch.Tensor):
-        """ctx: (B, n, c, c) raw [0,1]; avail: (B, n) bool. Returns (ctx_norm, measured)."""
+    def _degrade_context(self, ctx: torch.Tensor, avail: torch.Tensor, tgt_miss: torch.Tensor):
+        """
+        ctx: (B, n, c, c) raw [0,1]; avail: (B, n) bool; tgt_miss: (B, c, c) bool target mask.
+        Returns (ctx_norm, meas_code) with meas_code = 1 measured, 0.5 estimated, 0 junk/unavailable.
+
+        Context damage is often co-located with the target's damage (same scan defect in every
+        frame), and "estimated" pixels are mostly no-leak interpolations from measured pixels,
+        mimicking what an earlier reconstruction can actually know.
+        """
         B, n, c, _ = ctx.shape
+        dev = self.device
         flat = ctx.reshape(B * n, c, c)
         av = avail.reshape(B * n)
-        u = torch.rand(B * n, device=self.device)
+        u = torch.rand(B * n, device=dev)
         drop = (u < self.p_ctx_drop) | ~av
         clean = (~drop) & (u < self.p_ctx_drop + self.p_ctx_clean)
         partial = (~drop) & (~clean)
 
         meas = torch.ones_like(flat, dtype=torch.bool)
         if partial.any():
-            m = self.masks.sample(int(partial.sum()))  # True = missing
+            k = int(partial.sum())
+            m = self.masks.sample(k)  # independent damage, True = missing
+            same = torch.rand(k, device=dev) < self.p_ctx_same_mask
+            tm = tgt_miss[:, None].expand(B, n, c, c).reshape(B * n, c, c)[partial]
+            # co-located damage, optionally jittered by a few pixels (drift between frames)
+            sh = torch.randint(-2, 3, (2,), device="cpu").tolist() if torch.rand(()) < 0.5 else [0, 0]
+            tm = torch.roll(tm, shifts=(sh[0], sh[1]), dims=(-2, -1))
+            m = torch.where(same[:, None, None], tm, m)
             meas[partial] = ~m
         meas[drop] = False
 
-        # Missing context pixels: either zero (raw scarred frame) or an imperfect fill that
-        # mimics an earlier reconstruction (blurred + noisy truth, sometimes exact truth).
-        sig = torch.empty(B * n, device=self.device).uniform_(0.5, 3.0)
+        # Estimates for unmeasured pixels: 60% no-leak interpolation, 30% blurred truth, 10% exact truth.
+        mf = meas.float()
+        interp = push_pull_fill(flat, mf)
+        sig = torch.empty(B * n, device=dev).uniform_(0.5, 3.0)
         blurred = _gaussian_blur(flat, sig)
-        noise_sd = torch.empty(B * n, device=self.device).uniform_(0.0, 0.04)
-        fill = blurred + noise_sd[:, None, None] * torch.randn_like(flat)
-        exact = torch.rand(B * n, device=self.device) < 0.15
-        fill = torch.where(exact[:, None, None], flat, fill)
-        use_fill = torch.rand(B * n, device=self.device) < self.p_ctx_fill
+        noise_sd = torch.empty(B * n, device=dev).uniform_(0.0, 0.04)
+        blurred = blurred + noise_sd[:, None, None] * torch.randn_like(flat)
+        r = torch.rand(B * n, device=dev)
+        fill = torch.where((r < 0.6)[:, None, None], interp,
+                           torch.where((r < 0.9)[:, None, None], blurred, flat))
+        use_fill = torch.rand(B * n, device=dev) < self.p_ctx_fill
         content = torch.where(meas, flat, torch.where(use_fill[:, None, None], fill, torch.zeros_like(flat)))
 
         norm, _, _ = normalize_measured(content, meas)
-        zero_holes = (~meas) & (~use_fill[:, None, None])
-        norm = torch.where(zero_holes | drop[:, None, None], torch.zeros_like(norm), norm)
-        return norm.view(B, n, c, c), meas.float().view(B, n, c, c)
+        junk = (~meas) & (~use_fill[:, None, None])
+        norm = torch.where(junk | drop[:, None, None], torch.zeros_like(norm), norm)
+        code = torch.where(meas, torch.ones_like(norm),
+                           torch.where(use_fill[:, None, None], torch.full_like(norm, 0.5), torch.zeros_like(norm)))
+        code = torch.where(drop[:, None, None], torch.zeros_like(code), code)
+        return norm.view(B, n, c, c), code.view(B, n, c, c)
 
     @torch.no_grad()
     def __iter__(self):
@@ -359,7 +408,7 @@ class CondTrainLoader:
             keep = ~miss
             x1, _, _ = normalize_measured(tgt, keep)
             if self.n_ctx > 0:
-                ctx_n, ctx_m = self._degrade_context(ctx, avail)
+                ctx_n, ctx_m = self._degrade_context(ctx, avail, miss)
             else:
                 ctx_n = ctx_m = tgt.new_zeros((B, 0, self.crop, self.crop))
             yield x1[:, None], keep.float()[:, None], ctx_n, ctx_m

@@ -116,6 +116,8 @@ def parse_args():
     ap.add_argument("--p-ctx-drop", type=float, default=0.15)
     ap.add_argument("--p-ctx-clean", type=float, default=0.35)
     ap.add_argument("--p-ctx-fill", type=float, default=0.5)
+    ap.add_argument("--p-ctx-same-mask", type=float, default=0.5,
+                    help="Probability a partially measured context frame shares the target's damage pattern")
     ap.add_argument("--rot90", action="store_true", help="Enable transposition augmentation (off: scan lines are directional)")
     ap.add_argument("--dropout", type=float, default=0.1)
     ap.add_argument("--grad-checkpoint", action="store_true")
@@ -155,7 +157,7 @@ def main():
     bs = auto_batch_size(device, a.crop, a.grad_checkpoint) if str(a.batch_size) == "auto" else int(a.batch_size)
     if a.smoke_test:
         bs = min(bs, 8)
-    cfg = dict(vars(a), batch_size=bs, image_size=256, model_type="conditional_cfm",
+    cfg = dict(vars(a), batch_size=bs, image_size=256, model_type="conditional_cfm", ctx_meas_encoding="tri",
                model_channels=64, num_res_blocks=2, channel_mult="1,1,2,2,4,4",
                attention_resolutions="16,8", use_scale_shift_norm=True, num_heads=4)
     json.dump(cfg, open(out / "config.json", "w"), indent=2)
@@ -167,7 +169,8 @@ def main():
     masks = GPUMaskBuffer(device, a.crop, size=a.mask_buffer, num_workers=a.mask_workers, seed=a.seed)
     train_loader = CondTrainLoader(splits["train"], device, bs, crop=a.crop, n_ctx=a.n_ctx,
                                    p_ctx_drop=a.p_ctx_drop, p_ctx_clean=a.p_ctx_clean,
-                                   p_ctx_fill=a.p_ctx_fill, allow_rot90=a.rot90, mask_buffer=masks)
+                                   p_ctx_fill=a.p_ctx_fill, p_ctx_same_mask=a.p_ctx_same_mask,
+                                   allow_rot90=a.rot90, mask_buffer=masks)
     val_loader = CondTrainLoader(splits["val"], device, min(bs, 32), crop=a.crop, n_ctx=a.n_ctx,
                                  mask_buffer=masks)
     val_items, val_gts = build_val_items(splits["val"], a.n_ctx, a.val_images)
