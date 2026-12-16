@@ -28,9 +28,13 @@ import evaluate as ev  # noqa: E402
 from data_utils import _read_header_subtype  # noqa: E402
 
 # One colour per method, used identically in every figure (validated categorical slots, light mode).
-C = {"single": "#257de0", "recursive": "#f47230", "v1": "#00b894", "biharmonic": "#7a7a7a", "v2": "#6a4ce2"}
+C = {"single": "#257de0", "recursive": "#f47230", "v1": "#00b894", "biharmonic": "#7a7a7a", "v2": "#257de0",
+     "oracle": "#6a4ce2", "v1_25d": "#f2a600"}
 NAME = {"single": "Conditional FM, single frame", "recursive": "Conditional FM, recursive history",
-        "v1": "v1 Restora-Flow 2D (zero-shot)", "biharmonic": "Biharmonic interpolation"}
+        "v1": "v1 Restora-Flow 2D (zero-shot)", "biharmonic": "Biharmonic interpolation",
+        "oracle": "Conditional FM, clean t-1, t-2 (causal)",
+        "v1_25d": "v1 Restora-Flow 2.5D, clean t-1, t+1 (centred)"}
+MARK = {"single": "o", "recursive": "o", "v1": "s", "biharmonic": "D", "oracle": "^", "v1_25d": "v"}
 MISSING_RGB = "#ee7fac"
 TXT, TXT2, GRID = "#191919", "#666666", "#e6e6e6"
 RECIPES = ["pixel_dropouts", "afm_scan", "detector_dust", "structured_lines", "undersampled_2x", "undersampled_4x",
@@ -134,8 +138,8 @@ def recipe_table(R: Path, out: Path, tables: Path):
 # 2. gallery of generations + uncertainty
 # ----------------------------------------------------------------------------
 
-def gallery(R: Path, out: Path, frame: str, recipes, fname: str, title: str):
-    E = R / "eval_test_recursive"
+def gallery(R: Path, out: Path, frame: str, recipes, fname: str, title: str, mode: str = "recursive"):
+    E = R / f"eval_test_{mode}"
     man = pd.read_csv(E / "test_scarred/manifest.csv", dtype=str)
     man = man[man.source.map(lambda s: Path(s).name) == frame].set_index("label")
     cols = ["Ground truth", "Observed (pink = missing)", "Posterior mean (K=16)", "One posterior sample",
@@ -176,6 +180,95 @@ def gallery(R: Path, out: Path, frame: str, recipes, fname: str, title: str):
     fig.tight_layout(rect=(0, 0.015, 1, 0.97))
     fig.savefig(out / fname, dpi=140)
     plt.close(fig)
+
+
+# ----------------------------------------------------------------------------
+# 2b. clean auxiliary frames (2.5D upper-bound setting, as in the teammate's diffusion study)
+# ----------------------------------------------------------------------------
+
+def _per_image(p: Path) -> pd.DataFrame:
+    d = pd.read_csv(p)
+    return d.set_index("image")
+
+
+def clean_context(R: Path, out: Path, tables: Path):
+    """Paired comparison on identical scarred test images (same scar seeds) of every method that sees clean
+    neighbouring frames. Also flags the frames where v1 2.5D (centred, clamped indices) saw the clean target
+    itself as a 'neighbour' (first/last frame of a sequence)."""
+    from cond_data import sequence_positions
+    paths = json.load(open("splits.json"))["splits"]["test"]
+    pos = sequence_positions(paths)
+    seqlen = pd.Series([sid for sid, _ in pos.values()]).value_counts()
+    info = {p.name: (i, int(seqlen[sid])) for p, (sid, i) in pos.items()}
+
+    runs = {"v1": Path("runs/restora_flow_2d_strict/eval_each/evaluation.csv"),
+            "v1_25d": Path("runs/restora_flow_25d_s3/eval_each_clean_nbr/evaluation.csv"),
+            "single": R / "eval_test_none/evaluation.csv",
+            "recursive": R / "eval_test_recursive/evaluation.csv",
+            "oracle": R / "eval_test_oracle/evaluation.csv",
+            "biharmonic": R / "eval_test_recursive/baselines/biharmonic/evaluation.csv",
+            "prev_clean": R / "eval_test_recursive/baselines/prev_clean/evaluation.csv"}
+    D = {k: _per_image(p) for k, p in runs.items()}
+    common = sorted(set.intersection(*[set(d.index) for d in D.values()]))  # the 6 original recipes
+    ref = D["oracle"].loc[common]
+    for k in ["v1", "v1_25d"]:
+        same = (D[k].loc[common, "seed"].values == ref.seed.values).all()
+        assert same, f"{k}: scar seeds differ from the v3 test set; comparison would not be paired"
+    i_t = ref.ground_truth.map(lambda g: info[g][0])
+    n_t = ref.ground_truth.map(lambda g: info[g][1])
+    leak = (i_t == 0) | (i_t == n_t - 1)
+    full_hist = i_t >= 2
+    subsets = {"all 64 frames": np.ones(len(common), bool), "leak-free frames": ~leak.values}
+
+    metrics = ["PSNR", "SSIM", "gradient_Pearson", "spectrum_error", "uncertainty_vs_error_Pearson", "coverage_90"]
+    rows = []
+    for sname, msk in subsets.items():
+        ids = np.array(common)[msk]
+        for k in ["biharmonic", "prev_clean", "v1", "v1_25d", "single", "recursive", "oracle"]:
+            d = D[k].loc[ids]
+            for rcp, g in list(d.groupby("label")) + [("OVERALL", d)]:
+                r = {"subset": sname, "n_frames": int(len(set(g.ground_truth))), "method": k, "recipe": rcp}
+                r.update({m: g[m].mean() if m in g else np.nan for m in metrics})
+                rows.append(r)
+    t = pd.DataFrame(rows)
+    t.to_csv(tables / "clean_context_comparison.csv", index=False, float_format="%.4f")
+
+    # all 10 recipes for the v3 clean-history model, split by how much history the frame has
+    o = D["oracle"]
+    o_i = o.ground_truth.map(lambda g: info[g][0]).clip(upper=2)
+    full = pd.concat([o.groupby("label")[metrics].mean().assign(subset="all frames"),
+                      o[o_i == 2].groupby("label")[metrics].mean().assign(subset="frames with 2 previous frames")])
+    full.to_csv(tables / "oracle_all_recipes.csv", float_format="%.4f")
+
+    # figure: PSNR and coverage on leak-free frames, 6 recipes
+    sub = t[t.subset == "leak-free frames"].set_index(["method", "recipe"])
+    order = ["pixel_dropouts", "afm_scan", "detector_dust", "undersampled_2x", "torn", "aborted_scan", "OVERALL"]
+    series = ["v1", "v1_25d", "recursive", "oracle"]
+    fig, axes = plt.subplots(1, 2, figsize=(9.6, 4.2), sharey=True, gridspec_kw={"width_ratios": [1.6, 1]})
+    ys = np.arange(len(order))[::-1]
+    offs = np.linspace(-0.27, 0.27, len(series))
+    for ax, mk in zip(axes, ["PSNR", "coverage_90"]):
+        for k, o_ in zip(series, offs):
+            vals = np.array([sub[mk].get((k, r), np.nan) for r in order])
+            ax.scatter(vals, ys + o_, s=38, color=C[k], marker=MARK[k], edgecolor="white", linewidth=1.3, zorder=3,
+                       label=NAME[k])
+        _grid(ax, "x")
+        ax.axhline(0.5, color=GRID, lw=1)
+    axes[0].set_yticks(ys)
+    axes[0].set_yticklabels([r.replace("_", " ") for r in order])
+    axes[0].set_xlabel("PSNR on missing pixels (dB)")
+    axes[1].set_xlabel("coverage of the 90 % interval")
+    axes[1].axvline(0.9, color=TXT2, lw=0.8, ls=":")
+    axes[1].text(0.9, ys[0] + 0.55, " ideal", color=TXT2, fontsize=7.5)
+    n_lf = int(t[(t.subset == "leak-free frames") & (t.recipe == "OVERALL") & (t.method == "oracle")].n_frames.iloc[0])
+    axes[0].legend(loc="lower left", bbox_to_anchor=(0, 1.0), fontsize=8, ncol=2)
+    axes[0].set_title(f"Clean neighbouring frames: v1 vs v3 ({n_lf} leak-free test frames)", loc="left", pad=38)
+    fig.text(0.01, 0.01, "Same scarred images (identical scar seeds). Leak-free = not the first or last frame of its "
+             "sequence (where v1 2.5D's clamped neighbour was the clean target itself).", fontsize=7.5, color=TXT2)
+    fig.tight_layout(rect=(0, 0.03, 1, 1))
+    fig.savefig(out / "fig8_clean_context.png", dpi=150)
+    plt.close(fig)
+    return int(leak.sum() / 6), int(full_hist.sum() / 6)
 
 
 # ----------------------------------------------------------------------------
@@ -422,7 +515,12 @@ def main():
         gallery(R, out, _pick_frame(R, "gwy"),
                 ["pixel_dropouts", "afm_scan", "undersampled_4x", "detector_dust", "torn", "aborted_scan", "everything"],
                 "fig3_gallery_tiff.png", "Generations and uncertainty: test frame from a .gwy TIFF series, recursive history")
+        gallery(R, out, _pick_frame(R, "png"),
+                ["pixel_dropouts", "afm_scan", "undersampled_4x", "detector_dust", "torn", "aborted_scan", "everything"],
+                "fig9_gallery_png_clean_history.png",
+                "Generations and uncertainty: same PNG frame, clean previous frames t-1, t-2", mode="oracle")
         print("galleries", flush=True)
+        print("clean context: leaked frames, frames with 2 previous", clean_context(R, out, tables), flush=True)
         calibration(R, out)
         print("calibration", flush=True)
         training(out)

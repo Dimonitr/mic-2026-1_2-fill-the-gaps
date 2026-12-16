@@ -1,0 +1,99 @@
+subset,n_frames,method,recipe,PSNR,SSIM,gradient_Pearson,spectrum_error,uncertainty_vs_error_Pearson,coverage_90
+all 64 frames,64,biharmonic,aborted_scan,31.7425,0.8176,0.7235,0.0644,,
+all 64 frames,64,biharmonic,afm_scan,38.5266,0.9935,0.8837,0.0481,,
+all 64 frames,64,biharmonic,detector_dust,36.9067,0.9746,0.7853,0.0392,,
+all 64 frames,64,biharmonic,pixel_dropouts,38.4268,0.9957,0.9246,0.0222,,
+all 64 frames,64,biharmonic,torn,30.2332,0.8688,0.5412,0.0763,,
+all 64 frames,64,biharmonic,undersampled_2x,36.4742,0.9899,0.7368,0.2479,,
+all 64 frames,64,biharmonic,OVERALL,35.3850,0.9400,0.7658,0.0830,,
+all 64 frames,64,prev_clean,aborted_scan,35.5529,0.9000,0.7113,0.0694,,
+all 64 frames,64,prev_clean,afm_scan,32.4500,0.9489,0.8317,0.1244,,
+all 64 frames,64,prev_clean,detector_dust,32.5347,0.9230,0.6643,0.0519,,
+all 64 frames,64,prev_clean,pixel_dropouts,32.2448,0.9587,0.8270,0.0821,,
+all 64 frames,64,prev_clean,torn,32.4118,0.8997,0.6085,0.0315,,
+all 64 frames,64,prev_clean,undersampled_2x,31.8849,0.9343,0.8847,0.2201,,
+all 64 frames,64,prev_clean,OVERALL,32.8465,0.9274,0.7546,0.0966,,
+all 64 frames,64,v1,aborted_scan,32.5090,0.7825,0.7014,0.0703,0.6260,0.2754
+all 64 frames,64,v1,afm_scan,39.9160,0.9942,0.9059,0.0384,0.6952,0.7525
+all 64 frames,64,v1,detector_dust,39.1994,0.9826,0.8646,0.0379,0.6996,0.7658
+all 64 frames,64,v1,pixel_dropouts,40.6911,0.9967,0.9563,0.0184,0.7341,0.7733
+all 64 frames,64,v1,torn,30.5408,0.8781,0.5738,0.0794,0.6617,0.5859
+all 64 frames,64,v1,undersampled_2x,36.6416,0.9894,0.7545,0.1943,0.5676,0.6405
+all 64 frames,64,v1,OVERALL,36.5830,0.9372,0.7927,0.0731,0.6640,0.6322
+all 64 frames,64,v1_25d,aborted_scan,40.3021,0.9518,0.8225,0.0560,0.6482,0.5841
+all 64 frames,64,v1_25d,afm_scan,39.5762,0.9939,0.9234,0.0401,0.6821,0.8029
+all 64 frames,64,v1_25d,detector_dust,38.5837,0.9804,0.8528,0.0395,0.7006,0.7955
+all 64 frames,64,v1_25d,pixel_dropouts,39.9271,0.9961,0.9534,0.0198,0.7088,0.8152
+all 64 frames,64,v1_25d,torn,35.1450,0.9465,0.7436,0.0617,0.6775,0.6846
+all 64 frames,64,v1_25d,undersampled_2x,37.6847,0.9898,0.8784,0.1606,0.6430,0.6519
+all 64 frames,64,v1_25d,OVERALL,38.5365,0.9764,0.8623,0.0630,0.6767,0.7224
+all 64 frames,64,single,aborted_scan,29.7713,0.7313,0.7112,0.0745,0.7239,0.8766
+all 64 frames,64,single,afm_scan,39.7150,0.9939,0.8990,0.0429,0.6639,0.8969
+all 64 frames,64,single,detector_dust,39.3428,0.9820,0.8619,0.0337,0.6873,0.9129
+all 64 frames,64,single,pixel_dropouts,40.4694,0.9961,0.9518,0.0170,0.6975,0.8850
+all 64 frames,64,single,torn,31.3122,0.8923,0.5911,0.0712,0.6412,0.8900
+all 64 frames,64,single,undersampled_2x,36.8841,0.9894,0.7444,0.2164,0.5191,0.8539
+all 64 frames,64,single,OVERALL,36.2491,0.9308,0.7932,0.0760,0.6555,0.8859
+all 64 frames,64,recursive,aborted_scan,28.6498,0.7334,0.6753,0.1286,0.7312,0.8385
+all 64 frames,64,recursive,afm_scan,39.8191,0.9941,0.9020,0.0424,0.6687,0.8903
+all 64 frames,64,recursive,detector_dust,39.4417,0.9821,0.8628,0.0330,0.6785,0.9148
+all 64 frames,64,recursive,pixel_dropouts,40.4954,0.9961,0.9538,0.0168,0.6971,0.8833
+all 64 frames,64,recursive,torn,33.0534,0.9144,0.6481,0.0663,0.6606,0.9262
+all 64 frames,64,recursive,undersampled_2x,36.9155,0.9897,0.7441,0.2192,0.5171,0.8855
+all 64 frames,64,recursive,OVERALL,36.3958,0.9350,0.7977,0.0844,0.6589,0.8898
+all 64 frames,64,oracle,aborted_scan,34.8719,0.8395,0.7464,0.0652,0.6411,0.7587
+all 64 frames,64,oracle,afm_scan,39.7701,0.9940,0.9006,0.0428,0.6684,0.9003
+all 64 frames,64,oracle,detector_dust,39.4615,0.9825,0.8644,0.0333,0.6884,0.9189
+all 64 frames,64,oracle,pixel_dropouts,40.5268,0.9962,0.9532,0.0169,0.6980,0.8895
+all 64 frames,64,oracle,torn,33.3294,0.9193,0.6619,0.0650,0.6675,0.9187
+all 64 frames,64,oracle,undersampled_2x,36.9334,0.9898,0.7466,0.2214,0.5373,0.8846
+all 64 frames,64,oracle,OVERALL,37.4822,0.9535,0.8122,0.0741,0.6501,0.8784
+leak-free frames,53,biharmonic,aborted_scan,32.4206,0.8184,0.7488,0.0547,,
+leak-free frames,53,biharmonic,afm_scan,39.1401,0.9938,0.8803,0.0439,,
+leak-free frames,53,biharmonic,detector_dust,37.3194,0.9760,0.7954,0.0410,,
+leak-free frames,53,biharmonic,pixel_dropouts,39.0923,0.9959,0.9331,0.0214,,
+leak-free frames,53,biharmonic,torn,30.7201,0.8699,0.5492,0.0816,,
+leak-free frames,53,biharmonic,undersampled_2x,37.3981,0.9908,0.7547,0.2471,,
+leak-free frames,53,biharmonic,OVERALL,36.0151,0.9408,0.7769,0.0816,,
+leak-free frames,53,prev_clean,aborted_scan,36.6141,0.9102,0.7286,0.0614,,
+leak-free frames,53,prev_clean,afm_scan,32.5032,0.9485,0.8315,0.1278,,
+leak-free frames,53,prev_clean,detector_dust,32.5274,0.9227,0.6657,0.0544,,
+leak-free frames,53,prev_clean,pixel_dropouts,32.4040,0.9579,0.8294,0.0864,,
+leak-free frames,53,prev_clean,torn,33.0890,0.9059,0.6191,0.0298,,
+leak-free frames,53,prev_clean,undersampled_2x,32.3604,0.9338,0.9137,0.2043,,
+leak-free frames,53,prev_clean,OVERALL,33.2497,0.9298,0.7647,0.0940,,
+leak-free frames,53,v1,aborted_scan,33.2205,0.7762,0.7129,0.0612,0.6478,0.2684
+leak-free frames,53,v1,afm_scan,40.1635,0.9945,0.8988,0.0407,0.6928,0.7602
+leak-free frames,53,v1,detector_dust,39.5201,0.9835,0.8659,0.0400,0.7109,0.7754
+leak-free frames,53,v1,pixel_dropouts,41.0411,0.9968,0.9579,0.0186,0.7417,0.7828
+leak-free frames,53,v1,torn,31.2276,0.8810,0.5788,0.0822,0.6611,0.5968
+leak-free frames,53,v1,undersampled_2x,37.4388,0.9904,0.7648,0.1865,0.5828,0.6356
+leak-free frames,53,v1,OVERALL,37.1019,0.9371,0.7965,0.0715,0.6728,0.6365
+leak-free frames,53,v1_25d,aborted_scan,40.9926,0.9542,0.8250,0.0483,0.6546,0.5829
+leak-free frames,53,v1_25d,afm_scan,39.8584,0.9941,0.9186,0.0405,0.6820,0.8098
+leak-free frames,53,v1_25d,detector_dust,38.8184,0.9809,0.8476,0.0409,0.7036,0.8064
+leak-free frames,53,v1_25d,pixel_dropouts,40.1337,0.9961,0.9529,0.0201,0.7069,0.8240
+leak-free frames,53,v1_25d,torn,35.5688,0.9470,0.7348,0.0638,0.6765,0.6995
+leak-free frames,53,v1_25d,undersampled_2x,38.0515,0.9901,0.8681,0.1551,0.6319,0.6403
+leak-free frames,53,v1_25d,OVERALL,38.9039,0.9771,0.8578,0.0615,0.6759,0.7271
+leak-free frames,53,single,aborted_scan,29.9772,0.7141,0.7340,0.0648,0.7700,0.8919
+leak-free frames,53,single,afm_scan,40.3336,0.9944,0.8942,0.0412,0.6539,0.9063
+leak-free frames,53,single,detector_dust,39.7278,0.9830,0.8659,0.0356,0.6942,0.9207
+leak-free frames,53,single,pixel_dropouts,40.9108,0.9964,0.9555,0.0169,0.6999,0.9010
+leak-free frames,53,single,torn,31.6148,0.8912,0.5923,0.0771,0.6472,0.8922
+leak-free frames,53,single,undersampled_2x,37.8779,0.9903,0.7621,0.2099,0.5350,0.8503
+leak-free frames,53,single,OVERALL,36.7404,0.9282,0.8007,0.0743,0.6667,0.8937
+leak-free frames,53,recursive,aborted_scan,28.8542,0.7185,0.6964,0.1219,0.7665,0.8335
+leak-free frames,53,recursive,afm_scan,40.4164,0.9945,0.8974,0.0413,0.6624,0.9009
+leak-free frames,53,recursive,detector_dust,39.8366,0.9833,0.8662,0.0348,0.6857,0.9285
+leak-free frames,53,recursive,pixel_dropouts,40.9439,0.9964,0.9568,0.0166,0.6938,0.8972
+leak-free frames,53,recursive,torn,33.6166,0.9156,0.6600,0.0719,0.6657,0.9353
+leak-free frames,53,recursive,undersampled_2x,37.9264,0.9907,0.7620,0.2132,0.5376,0.8992
+leak-free frames,53,recursive,OVERALL,36.9323,0.9332,0.8065,0.0833,0.6686,0.8991
+leak-free frames,53,oracle,aborted_scan,35.8248,0.8381,0.7749,0.0572,0.6692,0.7598
+leak-free frames,53,oracle,afm_scan,40.3849,0.9945,0.8960,0.0412,0.6591,0.9107
+leak-free frames,53,oracle,detector_dust,39.8632,0.9836,0.8684,0.0350,0.6951,0.9277
+leak-free frames,53,oracle,pixel_dropouts,40.9602,0.9965,0.9568,0.0169,0.7004,0.9057
+leak-free frames,53,oracle,torn,33.9518,0.9218,0.6726,0.0703,0.6764,0.9261
+leak-free frames,53,oracle,undersampled_2x,37.9262,0.9907,0.7636,0.2157,0.5528,0.8868
+leak-free frames,53,oracle,OVERALL,38.1518,0.9542,0.8221,0.0727,0.6588,0.8861

@@ -21,6 +21,11 @@ MIC 2026 Challenge 1.2. Team `restora_flow_1_2`, branch `feature/conditional-cfm
   - Using the model's own previous reconstructions (realistic, causal) adds +1.7 dB on `torn`.
   - Clean previous frames would lift `aborted_scan` from 28.7 to **34.9 dB**.
   - Acquisition advice: if a scan aborts, the next frame should *not* fail in the same place.
+- **With clean auxiliary frames (the teammate's 2.5D setting), the old v1 2.5D is still better on large gaps.** §2b compares the two on the same images.
+  - v1 2.5D (centred, sees t+1): aborted scan 41.0 dB.
+  - v3 with clean t-1, t-2: 35.8 dB.
+  - v3 wins on small gaps and on calibration.
+  - A clean-context v3 variant is needed for a fair comparison with the teammate.
 - **Still pending:** the controlled "% missing vs accuracy" sweep (`gap_sweep.py`). It needs a B200 run (commands in §7), after which figure 6 and the recoverability table will be added.
 
 ## 1. Approach
@@ -108,6 +113,62 @@ By data subtype (recursive):
 | TIFF 256×256 RGB (= grey) | 50 | 31.5 | 0.938 | 0.80 | 0.60 |
 
 The TIFF series are under-represented in training (157 of 470 frames), and their uncertainty is slightly over-confident (coverage 0.80–0.83).
+
+## 2b. 2.5D with clean auxiliary frames (the teammate's diffusion setting)
+
+In this setting the neighbouring frames are **undamaged and not inpainted**, i.e. as if they had been acquired perfectly. It is an upper bound rather than a deployment scenario, but it is the setting of the teammate's 2.5D diffusion model. We have two models evaluated this way:
+
+| | v1 Restora-Flow 2.5D (`runs/restora_flow_25d_s3`) | v3 conditional FM, `oracle` mode (`runs/cond_causal_c2_v3/eval_test_oracle`) |
+|---|---|---|
+| Auxiliary frames | clean **t-1 and t+1** (centred, so it uses a *future* frame) | clean **t-1 and t-2** (causal) |
+| Trained with | always clean neighbours (unconditional prior over 3-frame stacks) | mixed history: 35 % clean, 50 % damaged + filled, 15 % none |
+| Inference | zero-shot mask guidance, 256² resize, 64 ODE steps + 4 corrections, K=16 | native resolution, 32 Euler steps, K=16 |
+| Recipes evaluated | the 6 original ones | all 10 |
+
+Both use the same scarred test images, with identical scar seeds per image, so the comparison is paired. v1 2.5D clamps neighbour indices at sequence ends, so on the first and last frame of every sequence one "neighbour" *was the clean target itself*. That affects 11 of 64 test frames. The table below therefore uses the **53 leak-free frames**. On all 64 frames the overall numbers are v1 2.5D 38.54 and v3 clean history 37.48 dB.
+
+![Clean neighbouring frames](figures/fig8_clean_context.png)
+
+PSNR (dB) on missing pixels, 53 leak-free test frames (coverage-90 in brackets):
+
+| Recipe | Biharmonic | Copy clean t-1 + linear fit | v1 2D | **v1 2.5D clean t±1** | v3 recursive | **v3 clean t-1, t-2** |
+|---|---:|---:|---:|---:|---:|---:|
+| pixel dropouts | 39.1 | 32.4 | 41.0 (0.78) | 40.1 (0.82) | 40.9 (0.90) | **41.0** (0.91) |
+| AFM scan | 39.1 | 32.5 | 40.2 (0.76) | 39.9 (0.81) | **40.4** (0.90) | 40.4 (0.91) |
+| detector dust | 37.3 | 32.5 | 39.5 (0.78) | 38.8 (0.81) | 39.8 (0.93) | **39.9** (0.93) |
+| undersampled 2× | 37.4 | 32.4 | 37.4 (0.64) | **38.1** (0.64) | 37.9 (0.90) | 37.9 (0.89) |
+| torn | 30.7 | 33.1 | 31.2 (0.60) | **35.6** (0.70) | 33.6 (0.94) | 34.0 (0.93) |
+| aborted scan | 32.4 | 36.6 | 33.2 (0.27) | **41.0** (0.58) | 28.9 (0.83) | 35.8 (0.76) |
+| **overall** | 36.0 | 33.2 | 37.1 (0.64) | **38.9** (0.73) | 36.9 (0.90) | 38.2 (0.89) |
+
+v3 with clean history t-1, t-2 on all 10 recipes (64 frames; frames at the start of a sequence have fewer than 2 previous frames):
+
+| Recipe | PSNR | SSIM | Gradient r | Spectrum err | Unc–err r | Coverage 90 | PSNR, frames with 2 previous |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| pixel dropouts | 40.53 | 0.996 | 0.953 | 0.017 | 0.70 | 0.89 | 41.08 |
+| AFM scan | 39.77 | 0.994 | 0.901 | 0.043 | 0.67 | 0.90 | 40.31 |
+| detector dust | 39.46 | 0.982 | 0.864 | 0.033 | 0.69 | 0.92 | 40.01 |
+| structured lines | 39.66 | 0.988 | 0.914 | 0.051 | 0.72 | 0.91 | 40.18 |
+| undersampled 2× | 36.93 | 0.990 | 0.747 | 0.221 | 0.54 | 0.88 | 38.13 |
+| undersampled 4× | 38.52 | 0.979 | 0.867 | 0.191 | 0.69 | 0.86 | 39.13 |
+| STEM mixed | 36.97 | 0.968 | 0.841 | 0.059 | 0.69 | 0.91 | 37.29 |
+| torn | 33.33 | 0.919 | 0.662 | 0.065 | 0.67 | 0.92 | 33.84 |
+| aborted scan | 34.87 | 0.839 | 0.746 | 0.065 | 0.64 | 0.76 | 35.70 |
+| everything | 33.87 | 0.914 | 0.747 | 0.189 | 0.68 | 0.80 | 34.89 |
+| **overall** | **37.39** | **0.957** | **0.824** | **0.093** | **0.67** | **0.88** | |
+
+**Reading:**
+
+- **Small and medium-density gaps.** Clean history adds almost nothing: dropouts, AFM glitches and dust gain ≤ 0.1 dB over recursive history. A single frame already contains the information. Here v3 beats v1 2.5D by 0.5–1.1 dB, with much better calibration (coverage 0.91–0.93 vs 0.81–0.82).
+- **Large gaps.** Here the clean auxiliary frames matter, and **v1 2.5D is clearly better** (aborted scan 41.0 vs 35.8 dB; torn 35.6 vs 34.0 dB). This setting is where our current model is weakest. There are three likely reasons:
+  1. **Future frame.** v1 2.5D sees t+1, so it *interpolates* between two clean frames, whereas v3 extrapolates from the past only. A causal model cannot do that in deployment, but the teammate's setting may allow it.
+  2. **Under-trusted history.** v3 was trained to be sceptical of its context: half the time the history was damaged or filled in. It therefore under-uses perfect history. Simply copying the clean previous frame with a linear intensity fit beats it on the aborted scan (36.6 vs 35.8 dB). The gallery below shows the same thing: with 68 % missing (`everything`) and clean previous frames available, the model still blurs the cell body instead of copying it from t-1.
+  3. **Smaller error bars.** v1 2.5D's coverage on the aborted scan is still only 0.58, so its error bars are too small even where its accuracy is high.
+- **Fair comparison with the teammate.** This needs a v3 variant trained *only* with clean auxiliary frames, matching their neighbour layout (t-1, t+1 or t-1, t-2). See §6.
+
+Same PNG frame as figure 2 in §3, now with clean previous frames instead of our own reconstructions:
+
+![Gallery with clean history](figures/fig9_gallery_png_clean_history.png)
 
 ## 3. Generations and uncertainty maps
 
@@ -210,14 +271,16 @@ Known limitations:
 - **Checkpoint selection is noisy.** `best_val_psnr` is chosen on 16 val frames.
 - **Unequal TIFF calibration.** Calibration is weaker on the TIFF subtypes.
 - **Missing comparison.** There is no head-to-head comparison with the teammate's diffusion baseline yet.
+- **Clean history is under-used.** v3 does not fully exploit clean auxiliary frames on large gaps (§2b).
 
 Candidate next steps, to agree on before starting:
 
 1. Run the gap sweep (required for §5).
-2. Scan planning: use the per-row predictive variance from the previous frames to choose which lines to measure. This covers the challenge's "which lines can be skipped" question.
-3. Large-cut fix (v4).
-4. Ablations (`--n-ctx 0`, `--rot90`).
-5. Collaborator comparison on the shared splits.
+2. For the comparison with the teammate's 2.5D diffusion: fine-tune or train a v3 variant that always sees clean auxiliary frames (`p_ctx_clean=1`), with the same neighbour layout as the teammate (t-1, t+1 or t-1, t-2). About 1 h on the B200.
+3. Scan planning: use the per-row predictive variance from the previous frames to choose which lines to measure. This covers the challenge's "which lines can be skipped" question.
+4. Large-cut fix (v4).
+5. Ablations (`--n-ctx 0`, `--rot90`).
+6. Collaborator comparison on the shared splits.
 
 ## 7. Reproduce
 
