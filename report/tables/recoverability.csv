@@ -1,0 +1,6 @@
+artefact,"2.5D recursive (own reconstructions of t-1, t-2)","2.5D recursive (own reconstructions of t-1, t-2) | calibrated up to",Biharmonic interpolation,2D (single frame) (v3),2D (single frame) (v3) | calibrated up to
+regular rows,88%,80%,80%,,
+random rows,78%,87%,63%,76%,64%
+pixel runs,88%,48%,88%,88%,61%
+holes,< 10%,80%,< 10%,< 10%,82%
+dust,80%,75%,61%,76%,77%
