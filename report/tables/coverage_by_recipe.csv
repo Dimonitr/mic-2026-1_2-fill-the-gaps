@@ -1,0 +1,12 @@
+recipe,v1 2D,single frame,recursive history
+pixel dropouts,0.7733,0.8850,0.8833
+afm scan,0.7525,0.8969,0.8903
+detector dust,0.7658,0.9129,0.9148
+structured lines,,0.9098,0.9110
+undersampled 2x,0.6405,0.8539,0.8855
+undersampled 4x,,0.6916,0.8864
+stem mixed,,0.9088,0.8972
+torn,0.5859,0.8900,0.9262
+aborted scan,0.2754,0.8766,0.8385
+everything,,0.8608,0.8504
+OVERALL,,0.8686,0.8884
