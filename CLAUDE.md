@@ -208,7 +208,8 @@ Diagnostics were run on existing `eval_each` outputs (CPU only). The scripts are
 7. **Evaluation coverage gaps**: `undersampled_4x`, `structured_lines`, `stem_mixed` and `everything` are never evaluated. There is no per-subtype (SPM vs STEM) breakdown and no classical baseline (e.g. `skimage.restoration.inpaint_biharmonic`).
 8. **Mean vs sample realism trade-off**: a single posterior sample has a better `spectrum_error` (0.063 vs 0.073) and `distribution_distance` than the mean, but loses ~0.5 dB PSNR. The challenge scores "physical plausibility", so report both.
 9. **Exporter marker pixels break min/max normalisation (found 2026-12-16)**: every 16-bit image is pre-stretched so that exactly one pixel is 0 and one is 65535; in the dated PNGs the 65535 pixel is a marker at (0,0), while real content tops out near 40k (p99.9). Full-image min/max at inference compressed content vs. training crops (which rarely contain the corner) -> large PNG errors, especially with context. v2 now uses robust quantile normalisation over measured pixels (`--norm-quantiles 0.005,0.995`, default; stored as `norm_q` in the checkpoint config). On the min/max-trained step-12000 v2 model, switching inference alone to quantiles raised PNG aborted_scan from 17.4/23.3 to 25.1/28.0 dB (with context).
-10. RGB `tiff_256x256_c3` images have identical R=G=B channels (verified on all 41 train+test), so grayscale processing is lossless.
+10. **V100 nodes cannot run the `hackathon` env**: Slurm job 4450132 (falcon4, Tesla V100) failed with `CUDA error: no kernel image is available for execution on the device` — the installed PyTorch build has no sm_70 kernels. Use the B200 (or rebuild the env) for any GPU work; `train_restora_flow.sbatch` on V100 partitions will fail.
+11. RGB `tiff_256x256_c3` images have identical R=G=B channels (verified on all 41 train+test), so grayscale processing is lossless.
 
 ---
 
@@ -312,6 +313,11 @@ python -u baselines.py --eval-dir runs/cond_causal_c2/eval_test_recursive --work
 - **Implemented, not yet run on GPU** (branch `feature/conditional-cfm`): P0.1 leak fix in `evaluate_and_visualize.py` (boundary duplicate -> fully unknown channel); P0.3/P0.4 via `evaluate_cond.py` (all 10 recipes, subtype breakdown, sample-vs-mean, float32 outputs) and `baselines.py`; P1.1 `calibrate.py`; P2 + P3 merged into the v2 mask-conditional causal model at native resolution (`train_cond.py`, flips-only aug by default, `--rot90` to ablate), including recursive (deployment-realistic) inference. MC-dropout flag available for P1.3.
 - CPU checks passed: warm start reproduces the prior exactly, gradients reach the conditioning channels, measured pixels are exact after inference, end-to-end recursive eval + calibration + baselines run on a 3-frame subset.
 - Decision (user, 2026-12-16): 2.5D must be causal/recursive (t-1..t-n, using our own reconstructions); clean future frames are unrealistic. Mask-conditional training is the main line.
+
+### v2/v3 results so far (2026-12-16)
+- Runs: `runs/cond_causal_c2` (stopped, flawed context pathway), `runs/cond_causal_c2_v2` (tri-state context fix, min/max norm, 20k steps), `runs/cond_causal_c2_v3` (+ robust quantile norm, 20k steps; final val PSNR 33.21 vs v2 32.11; val aborted_scan 27.1 vs 23.8).
+- **v2 test, recursive context, robust norm at inference** (`runs/cond_causal_c2_v2/eval_test_recursive_robust`, K=16, 32 Euler steps, 10 recipes, n=640): overall PSNR 36.50, SSIM 0.947, cov90 **0.851**, unc_r 0.670. On the 6 original recipes: PSNR 36.77 (v1 2D 36.58), cov90 **0.853 vs 0.632**; torn 33.28 (v1 2D 30.54); aborted_scan 30.85 (v1 2D 32.51 — main remaining weakness). The mean beats a single sample by ~2 dB (v1: 0.5 dB), i.e. samples are now much more diverse, consistent with the better calibration. v1 2.5D numbers are not leak-free (pre-fix), so compare against v1 2D.
+- Pending: v3 test evaluation in all context modes, val-based calibration, baselines.
 
 ### P0 — Correctness and evaluation protocol (inference/eval only, no retraining)
 1. **Fix the boundary self-leak**: when a clamped neighbour index equals the target, mark that channel fully unknown (`keep=0`) at inference, and apply the same rule in training ("neighbour dropout"). Do *not* duplicate the target. Re-run 2.5D evals and replace the Section 5 2.5D numbers.
