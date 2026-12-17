@@ -1,0 +1,11 @@
+# Install PyTorch for your GPU first (https://pytorch.org/get-started/locally/). Tested: Python 3.11, torch 2.15.
+torch>=2.2
+numpy>=1.24
+scipy>=1.10
+scikit-image>=0.21
+tifffile>=2023.7
+pillow>=10.0
+matplotlib>=3.7
+pandas>=2.0
+tqdm>=4.66
+POT>=0.9          # optimal-transport pairing, only for training the warm-start prior (train.py)

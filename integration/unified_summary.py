@@ -1,11 +1,11 @@
 """Tables and figures for the unified flow-matching vs diffusion comparison (CPU, seconds).
 
-Reads the outputs of UNIFIED_EXPERIMENTS.md (fillgaps pipeline) and writes report/unified/:
+Reads the outputs of REPRODUCE.md §3 (diffusion/ pipeline) and writes report/unified/:
   main_table.{csv,md}, paired.csv, by_damage.csv, by_missing.csv, by_type.csv,
   sweep_psnr.csv, sweep_cov90.csv, planning_psnr.csv, planning_cov90.csv, rolling_psnr.csv, rolling_cov90.csv,
   figU1_damage_diff.png, figU2_cut_examples.png, and copies of the pipeline's own figures.
 
-    python integration/unified_summary.py --fg ../fillgaps-diffusion_for_Dima
+    python integration/unified_summary.py               # after REPRODUCE.md §3a-3b
 """
 
 from __future__ import annotations
@@ -23,8 +23,11 @@ import numpy as np  # noqa: E402
 import pandas as pd  # noqa: E402
 
 REPO = Path(__file__).resolve().parents[1]
-MODELS = {"Interp": "interp", "Diff-2D": "sicm", "Diff-2.5D": "sicm25",
-          "Flow-2D": "u_cond_2d", "Flow-2.5D": "u_cond_clean", "Flow-2.5D-rec": "u_cond_c2"}
+# label -> prediction folder pred_u/test_<name>; first name = REPRODUCE.md, second = original run names
+MODELS = {"Interp": ("interp",), "Diff-2D": ("diffusion_2d", "sicm"), "Diff-2.5D": ("diffusion_25d", "sicm25"),
+          "Flow-2D": ("flow_2d", "u_cond_2d"), "Flow-2.5D": ("flow_25d_clean", "u_cond_clean"),
+          "Flow-2.5D-rec": ("flow_25d_rec", "u_cond_c2")}
+OPTIONAL = {"PConv": ("pconv",)}
 COLS = ["PSNR", "SSIM", "Pearson", "NRMSE", "gradient_Pearson", "distribution_distance", "spectrum_error",
         "uncertainty_vs_error_Pearson", "coverage_90"]
 SHORT = {"gradient_Pearson": "grad r", "distribution_distance": "dist. dist.", "spectrum_error": "spectrum err",
@@ -43,7 +46,7 @@ def md_table(df, fmt="{:.3f}"):
 
 def main():
     ap = argparse.ArgumentParser()
-    ap.add_argument("--fg", required=True, help="fillgaps-diffusion_for_Dima folder")
+    ap.add_argument("--fg", default=str(REPO / "diffusion"), help="folder where the fillgaps pipeline was run")
     ap.add_argument("--out", default=str(REPO / "report/unified"))
     a = ap.parse_args()
     FG, out = Path(a.fg).resolve(), Path(a.out)
@@ -51,9 +54,19 @@ def main():
     sys.path.insert(0, str(FG))
     from fillgaps.data import read_image, read_mask
 
-    models = dict(MODELS)
-    if (FG / "pred_u/test_pconv/recon/evaluation.csv").exists():  # optional: partial-conv U-Net baseline
-        models["PConv"] = "pconv"
+    def find(names):
+        for n in names:
+            if (FG / f"pred_u/test_{n}/recon/evaluation.csv").exists():
+                return n
+        return None
+
+    models = {}
+    for k, names in {**MODELS, **OPTIONAL}.items():
+        n = find(names)
+        if n is None and k in MODELS:
+            raise SystemExit(f"{k}: no pred_u/test_{{{','.join(names)}}}/recon/evaluation.csv under {FG}")
+        if n is not None:
+            models[k] = n
     D = {k: pd.read_csv(FG / f"pred_u/test_{v}/recon/evaluation.csv").set_index("image") for k, v in models.items()}
     T = pd.DataFrame({k: d.reindex(columns=COLS).mean() for k, d in D.items()}).T
     T.insert(1, "PSNR median", [d.PSNR.median() for d in D.values()])
@@ -132,8 +145,8 @@ def main():
         gt = read_image(FG / row.source)
         miss_m = read_mask(FG / "scarred_u_test" / row["mask"], gt.shape)
         lo, hi = np.percentile(gt, (0.5, 99.5))
-        recs = {k: read_image(FG / f"pred_u/test_{MODELS[k]}/recon/{stem}.tif") for k in show}
-        stds = {k: read_image(FG / f"pred_u/test_{MODELS[k]}/std/{stem}.tif") for k in show}
+        recs = {k: read_image(FG / f"pred_u/test_{models[k]}/recon/{stem}.tif") for k in show}
+        stds = {k: read_image(FG / f"pred_u/test_{models[k]}/std/{stem}.tif") for k in show}
         smax = max(np.percentile(s[miss_m], 99) for s in stds.values())
         inp = np.where(miss_m, np.nan, gt)
         panels = [("ground truth", gt, "gray", lo, hi), ("input (gaps white)", inp, "gray", lo, hi)]

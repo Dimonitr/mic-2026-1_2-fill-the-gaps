@@ -7,7 +7,7 @@
     "val": 66,
     "test": 67
   },
-  "source": "/gpfs/helios/projects/PerkinElmer/brightfield-to-fluorescence-translation/bf-to-fl-translation-pe/MIC_2026/fillgaps-diffusion_for_Dima/data/splits.json",
+  "source": "/gpfs/helios/projects/PerkinElmer/brightfield-to-fluorescence-translation/bf-to-fl-translation-pe/MIC_2026/restora_flow_1_2/diffusion/data/splits.json",
   "note": "train/val/test = diffusion splits.json train/calib/test (unified comparison)",
   "groups": {
     "train": [

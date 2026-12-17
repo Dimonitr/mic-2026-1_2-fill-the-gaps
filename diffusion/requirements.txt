@@ -1,0 +1,9 @@
+# Install PyTorch for your GPU first (https://pytorch.org/get-started/locally/); Colab already has it.
+torch>=2.2
+numpy>=1.24
+scipy>=1.10
+scikit-image>=0.21
+tifffile>=2023.7
+pillow>=10.0
+matplotlib>=3.7
+tqdm>=4.66

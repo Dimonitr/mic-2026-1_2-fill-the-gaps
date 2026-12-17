@@ -1,16 +1,14 @@
 """Build ONE split for flow matching and diffusion from the diffusion repo's data/splits.json.
 
-The diffusion repo's split folders (data/train, data/calib, data/test) are NOT a clean copy of
-data/splits.json: prepare_splits.py copies into existing folders without clearing them, so stale
-files from earlier split runs remain (e.g. 54 of the 67 test frames of splits.json also sit in
-data/train). The json lists themselves are disjoint. This script uses only the json lists and writes
+Source of truth: diffusion/data/splits.json (whole days / blocks of 20 frames, 457 / 66 / 67).
+Only the json lists are used (an earlier copy of the split folders had gone stale). Writes
 
-  1. <diffusion>/data_clean/{train,calib,test}/   symlinks named exactly as in splits.json
+  1. diffusion/data_clean/{train,calib,test}/     symlinks named exactly as in splits.json
                                                   (input for the diffusion train.py / scar.py / sweeps)
   2. restora_flow_1_2/splits_unified.json         our format: strict_date_split=true, absolute paths
                                                   to MIC_2026/Images, val = calib (for train_cond.py etc.)
 
-    python integration/make_unified_split.py --diffusion-dir ../fillgaps-diffusion_for_Dima
+    python integration/make_unified_split.py            # uses diffusion/data/splits.json and $IMAGES_DIR
 """
 
 from __future__ import annotations
@@ -29,7 +27,7 @@ PREFIX = "Images__"  # prepare_splits.py names files <zip folder>__<file name>
 
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    ap.add_argument("--diffusion-dir", required=True)
+    ap.add_argument("--diffusion-dir", default=str(REPO / "diffusion"))
     ap.add_argument("--images", default=str(IMAGES_DIR))
     ap.add_argument("--out-json", default=str(REPO / "splits_unified.json"))
     ap.add_argument("--out-dirname", default="data_clean")

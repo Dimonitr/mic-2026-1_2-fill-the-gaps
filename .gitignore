@@ -4,7 +4,7 @@ __pycache__/
 .ipynb_checkpoints/
 out/
 runs/
-splits.json
+/splits.json
 *.pt
 *.pth
 *.ckpt
@@ -14,3 +14,23 @@ splits.json
 *.tiff
 .DS_Store
 Thumbs.db
+
+# diffusion/ working folders (data links, runs, predictions, damaged sets, experiment outputs)
+diffusion/data/train/
+diffusion/data/calib/
+diffusion/data/test/
+diffusion/data_clean/
+diffusion/runs*/
+diffusion/pred_*/
+diffusion/scarred_*/
+diffusion/logs_*/
+diffusion/sweep_*/
+diffusion/planning_*/
+diffusion/rolling*/
+diffusion/figures*/
+diffusion/smoke_run/
+diffusion/line_plan/
+weights/*.pt
+
+# external dependency (see REPRODUCE.md)
+external/

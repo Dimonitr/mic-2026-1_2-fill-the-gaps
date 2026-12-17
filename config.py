@@ -2,28 +2,33 @@
 
 from __future__ import annotations
 
+import os
 import sys
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from typing import List, Optional, Tuple, Union
 
 
-MIC_ROOT = Path(
+# Paths. Every one can be overridden with an environment variable of the same name, so the repo runs
+# on another machine without editing this file (see README.md, "Setup").
+_DEFAULT_MIC_ROOT = (
     "/gpfs/helios/projects/PerkinElmer/brightfield-to-fluorescence-translation/"
     "bf-to-fl-translation-pe/MIC_2026"
 )
+MIC_ROOT = Path(os.environ.get("MIC_ROOT", _DEFAULT_MIC_ROOT))
 PIPELINE_DIR = Path(__file__).resolve().parent
-IMAGES_DIR = MIC_ROOT / "Images"
-RESTORA_MEDICAL_DIR = MIC_ROOT / "Restora-Flow" / "medical"
-STARTER_KIT_DIR = (
+IMAGES_DIR = Path(os.environ.get("IMAGES_DIR", MIC_ROOT / "Images"))  # the 590 challenge images
+RESTORA_MEDICAL_DIR = Path(os.environ.get("RESTORA_MEDICAL_DIR", MIC_ROOT / "Restora-Flow" / "medical"))
+STARTER_KIT_DIR = Path(os.environ.get(
+    "STARTER_KIT_DIR",
     MIC_ROOT
     / "2026_ML_for_Microscopy"
     / "1. Data Analysis & Reconstruction"
     / "1.2_Fill the Gaps: Probabilistic Microscopy Inpainting and Scan Prediction"
-    / "starter_kit"
-)
+    / "starter_kit",
+))
 DEFAULT_RUN_DIR = PIPELINE_DIR / "runs" / "restora_flow_v1"
-DEFAULT_SPLITS_PATH = PIPELINE_DIR / "splits.json"
+DEFAULT_SPLITS_PATH = PIPELINE_DIR / "splits_unified.json"
 
 DEFAULT_TEST_RECIPES: List[str] = [
     "afm_scan",

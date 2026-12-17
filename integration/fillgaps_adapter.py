@@ -5,7 +5,7 @@ model (splits, scar.py masks, normalisation, padding, mean/std over samples, cal
 this class only turns noise into one sample per batch element.
 
     python predict.py --adapter /abs/restora_flow_1_2/integration/fillgaps_adapter.py:FlowCondAdapter \
-        --adapter-args '{"ckpt": "/abs/restora_flow_1_2/runs/u_cond_2d/checkpoints/best_val_psnr.pt"}' \
+        --adapter-args '{"ckpt": "/abs/restora_flow_1_2/weights/flow_2d.pt"}' \
         --manifest scarred_test/manifest.csv --out pred_flow2d --n-samples 16 --steps 32 --batch 16
 
 Translation between the two conventions (checked against cond_infer.run_items):
