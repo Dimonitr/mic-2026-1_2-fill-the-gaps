@@ -9,12 +9,15 @@ from pathlib import Path
 from typing import List, Optional, Tuple, Union
 
 
-# Paths. Every one can be overridden with an environment variable of the same name, so the repo runs
-# on another machine without editing this file (see README.md, "Setup").
-_DEFAULT_MIC_ROOT = (
-    "/gpfs/helios/projects/PerkinElmer/brightfield-to-fluorescence-translation/"
-    "bf-to-fl-translation-pe/MIC_2026"
-)
+# Paths. Set them with environment variables (IMAGES_DIR, RESTORA_MEDICAL_DIR, STARTER_KIT_DIR, or
+# MIC_ROOT for all three), or put machine-specific defaults in a gitignored `local_paths.py` next to
+# this file, e.g.  MIC_ROOT = "/data/MIC_2026"   (see README.md, "Setup").
+_DEFAULT_MIC_ROOT = "/path/to/MIC_2026"  # placeholder
+_LOCAL = Path(__file__).resolve().parent / "local_paths.py"
+if _LOCAL.exists():
+    _ns: dict = {}
+    exec(compile(_LOCAL.read_text(), str(_LOCAL), "exec"), _ns)
+    _DEFAULT_MIC_ROOT = str(_ns.get("MIC_ROOT", _DEFAULT_MIC_ROOT))
 MIC_ROOT = Path(os.environ.get("MIC_ROOT", _DEFAULT_MIC_ROOT))
 PIPELINE_DIR = Path(__file__).resolve().parent
 IMAGES_DIR = Path(os.environ.get("IMAGES_DIR", MIC_ROOT / "Images"))  # the 590 challenge images

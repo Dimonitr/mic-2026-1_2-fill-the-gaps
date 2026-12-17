@@ -58,6 +58,41 @@ The checkpoints and the exact damaged test sets are attached to the GitHub relea
 | `diffusion/` | Diffusion model, PConv baseline and the shared evaluation pipeline: `predict.py`, `calibrate.py`, `gap_sweep.py`, `scan_planning.py`, `rolling_eval.py`, `visualize.py`. See `diffusion/README.md` |
 | `weights/calibration/` | Fitted std multipliers, one per model |
 | `report/` | Final report and figures |
-| `splits_unified.json` | The shared split in the format of the root scripts; `make_unified_split.py` rewrites it for your paths |
+| `CITATIONS.bib` | BibTeX for every work, code base and dataset listed under References |
 
-The flow-matching UNet comes from [Restora-Flow](https://github.com/imigraz/Restora-Flow) (`medical/generative_model`, commit `00e04a9`). It is not modified.
+`splits_unified.json` (the split with absolute paths, read by the root scripts) and `local_paths.py` (optional machine-specific paths) are created locally and are not tracked; see `REPRODUCE.md`.
+
+## Contributors
+
+- **Diffusion model, PConv baseline and the shared evaluation pipeline (`diffusion/`):** Ekaterina Sedykh, University of Bern.
+- **Mask-conditional flow matching, integration of the two pipelines, unified experiments:** this repository's authors.
+
+## Data
+
+The 590 SICM images come from Ayar et al., *SICM images dataset*, Zenodo, 2025, [record 24306933](https://zenodo.org/records/24306933), licensed CC BY-SA 4.0. They are not included in this repository. The damaged test sets attached to the release are derived from them and are shared under the same licence. The damage generator (`scar.py`) and the scorer (`evaluate.py`) are from the challenge starter kit (Challenge 1.2, Zahra Ayar Dulabi, EPFL).
+
+## References
+
+BibTeX for all entries: [`CITATIONS.bib`](CITATIONS.bib).
+
+**Data and task**
+- Z. Ayar, M. Penedo, J. Shi, B. Drake, G. Fantner. *SICM images dataset.* Zenodo, 2025. https://zenodo.org/records/24306933
+- Z. Ayar, M. Penedo, B. Drake, J. Shi, S. M. Leitao, I. Krawczuk, H. Miljkovic, A. Radenovic, J. Ban, V. Cevher, G. E. Fantner. *Deep-learning-assisted SICM for enhanced real-time imaging of nanoscale biological dynamics.* bioRxiv 2025, doi:10.1101/2025.07.08.663539; published in Small Methods, doi:10.1002/smtd.202501080. The PConv baseline follows this paper.
+
+**Flow matching**
+- A. Hadzic, F. Thaler, L. Bogensperger, S. J. Joham, M. Urschler. *Restora-Flow: Mask-Guided Image Restoration with Flow Matching.* WACV 2026. Code: https://github.com/imigraz/Restora-Flow (`medical/generative_model`, commit `00e04a9`). We use its UNet definition unmodified.
+- Y. Lipman, R. T. Q. Chen, H. Ben-Hamu, M. Nickel, M. Le. *Flow Matching for Generative Modeling.* ICLR 2023.
+- A. Tong, K. Fatras, N. Malkin, G. Huguet, Y. Zhang, J. Rector-Brooks, G. Wolf, Y. Bengio. *Improving and generalizing flow-based generative models with minibatch optimal transport.* TMLR 2024. Minibatch OT pairing for the warm-start prior.
+
+**Diffusion**
+- J. Ho, A. Jain, P. Abbeel. *Denoising Diffusion Probabilistic Models.* NeurIPS 2020.
+- J. Song, C. Meng, S. Ermon. *Denoising Diffusion Implicit Models.* ICLR 2021. DDIM sampling.
+- C. Saharia, W. Chan, H. Chang, C. Lee, J. Ho, T. Salimans, D. Fleet, M. Norouzi. *Palette: Image-to-Image Diffusion Models.* SIGGRAPH 2022. Our diffusion model re-implements its conditioning scheme; no Palette code is used.
+
+**Networks and baselines**
+- P. Dhariwal, A. Nichol. *Diffusion Models Beat GANs on Image Synthesis.* NeurIPS 2021. Code: https://github.com/openai/guided-diffusion. The Restora-Flow UNet derives from it, via med-ddpm.
+- Z. Dorjsembe, H.-K. Pao, S. Odonchimed, F. Xiao. *Conditional Diffusion Models for Semantic 3D Brain MRI Synthesis.* IEEE JBHI 2024. Code: https://github.com/mobaidoctor/med-ddpm.
+- O. Ronneberger, P. Fischer, T. Brox. *U-Net: Convolutional Networks for Biomedical Image Segmentation.* MICCAI 2015.
+- G. Liu, F. A. Reda, K. J. Shih, T.-C. Wang, A. Tao, B. Catanzaro. *Image Inpainting for Irregular Holes Using Partial Convolutions.* ECCV 2018. The layers of the PConv baseline.
+
+**Software:** PyTorch (Paszke et al., NeurIPS 2019), POT: Python Optimal Transport (Flamary et al., JMLR 2021), NumPy (Harris et al., Nature 2020), SciPy (Virtanen et al., Nature Methods 2020), scikit-image (van der Walt et al., PeerJ 2014).

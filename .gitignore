@@ -34,3 +34,7 @@ weights/*.pt
 
 # external dependency (see REPRODUCE.md)
 external/
+
+# machine-specific paths: local config and the generated split with absolute paths
+local_paths.py
+/splits_unified.json

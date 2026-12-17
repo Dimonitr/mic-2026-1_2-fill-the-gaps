@@ -2,26 +2,30 @@
 
 MIC 2026 Challenge 1.2, *Fill the Gaps: Probabilistic Microscopy Inpainting and Scan Prediction*. Final results, 2026-12-18.
 
+Contributors: Ekaterina Sedykh (University of Bern), diffusion model, PConv baseline and the shared evaluation pipeline; this repository's authors, flow matching and the unified experiments.
+
 **The question.** Which acquisition artefacts can probabilistic inpainting repair, and how much of a scan can be missing before it fails? Does the model know when it fails? Can its uncertainty tell us which lines to scan next?
 
 **What we compare.** Two generative model families, each in a single-frame (2D) version and a version that also sees the two previous frames of the time series (2.5D). Both are trained, calibrated and scored by one pipeline on one split. Linear interpolation and a partial-convolution U-Net are the baselines.
 
 ## Methods
 
-**Flow matching (ours; repo root).** A mask-conditional flow-matching UNet with ~31 M parameters, using the UNet of Restora-Flow.
+**Flow matching (ours; repo root).** A mask-conditional flow-matching model [Lipman et al. 2023] with ~31 M parameters. Its UNet comes from Restora-Flow [Hadzic et al. 2026], which derives from guided-diffusion [Dhariwal & Nichol 2021] via med-ddpm [Dorjsembe et al. 2024].
 - **Input:** `[x_t, y·keep, keep, ctx₁, code₁, ctx₂, code₂]`, where `y` is the measured image and `keep` is 1 on measured pixels. The code is 1 for a measured context pixel, 0.5 for a pixel filled by the model, and 0 when no frame is available.
 - **Training masks:** drawn on the fly from `scar.py` damage types plus line-undersampling patterns, covering 2–92 % of the image.
 - **Resolution:** native, reflect-padded to a multiple of 32.
 - **Normalisation:** the 0.5–99.5 % quantiles of the measured pixels.
-- **Warm start:** an unconditional flow-matching prior (`train.py`).
+- **Warm start:** an unconditional flow-matching prior with minibatch-OT pairing (`train.py`) [Tong et al. 2024].
 - **Variants:** Flow-2D has no context. Flow-2.5D-rec is trained on a mix of no, clean and damaged-then-filled history, so it can run recursively on its own reconstructions. Flow-2.5D is Flow-2.5D-rec fine-tuned on clean history.
 - **Inference:** K = 16 samples with 32 Euler steps. The reconstruction is the sample mean; the uncertainty is the sample std times one multiplier fitted on the calibration split.
 
-**Diffusion (`diffusion/`).** A Palette-style conditional DDPM: 63 M parameters, 1000 training steps, 50 DDIM sampling steps. It uses the same normalisation and the same calibration procedure. The 2.5D version takes the two previous frames, found by the time stamp in the file name.
+**Diffusion (`diffusion/`).** A Palette-style [Saharia et al. 2022] conditional DDPM [Ho et al. 2020]: 63 M parameters, 1000 training steps, 50 DDIM sampling steps [Song et al. 2021]. It uses the same normalisation and the same calibration procedure. The 2.5D version takes the two previous frames, found by the time stamp in the file name.
 
 **Baselines.**
 - **Interpolation:** linear, down each column.
-- **PConv:** the partial-convolution U-Net of Ayar et al. (Small Methods 2025), re-implemented in `diffusion/pconv_baseline.py`.
+- **PConv:** the partial-convolution [Liu et al. 2018] U-Net of Ayar et al. (2025), re-implemented in `diffusion/pconv_baseline.py`.
+
+**Data.** 590 SICM images [Ayar et al., Zenodo 2025; CC BY-SA 4.0].
 
 **Shared pipeline.** `diffusion/predict.py`, `calibrate.py`, `gap_sweep.py`, `scan_planning.py` and `rolling_eval.py`, with the starter kit's `scar.py` and `evaluate.py`. The flow models run in it through `integration/fillgaps_adapter.py`; the condition it builds matches our own inference code to within 2e-7.
 
@@ -169,3 +173,7 @@ Full table: `unified/sweep_psnr.csv`; figures `unified/figU_sweep_u_gap_sweep*.p
 - **Diffusion:** sharper at small and medium damage, and its std is the better guide for choosing scan lines.
 - **Flow matching:** about 1.5× fewer network calls per sample (32 vs 50), never fails badly, and extends to 87.5 % missing. Its calibrated intervals are conservative.
 - **Large one-sided cuts** remain the hardest case for single-frame models. Clean or self-reconstructed history fixes most of the error.
+
+## References
+
+Full list with BibTeX: [`../README.md`](../README.md#references), [`../CITATIONS.bib`](../CITATIONS.bib).

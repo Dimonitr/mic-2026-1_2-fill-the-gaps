@@ -9,7 +9,7 @@ All commands are plain shell. Run them from the repository root unless a step sa
 ## 0. Setup
 
 **Data.** The data is not in this repo; both items come with the challenge.
-- `Images/`: the 590 clean SICM images of Challenge 1.2.
+- `Images/`: the 590 clean SICM images of Challenge 1.2, from [Zenodo record 24306933](https://zenodo.org/records/24306933) (`Images.zip`, CC BY-SA 4.0).
 - The challenge `starter_kit/`, which provides `scar.py` and `evaluate.py`.
 
 ```bash
@@ -30,7 +30,7 @@ pip install -r requirements.txt                   # after installing PyTorch for
 ```
 Tested with Python 3.11, PyTorch 2.15 (CUDA 13.2) on an NVIDIA B200. The code needs PyTorch ≥ 2.2.
 
-`config.py` reads `IMAGES_DIR`, `RESTORA_MEDICAL_DIR` and `STARTER_KIT_DIR` from the environment. To change all three at once, set `MIC_ROOT` to a folder containing `Images/`, `Restora-Flow/` and the challenge folder.
+`config.py` reads `IMAGES_DIR`, `RESTORA_MEDICAL_DIR` and `STARTER_KIT_DIR` from the environment. To change all three at once, set `MIC_ROOT` to a folder containing `Images/`, `Restora-Flow/` and the challenge folder. You can also put `MIC_ROOT = "/your/path"` in a file `local_paths.py` at the repo root; it is gitignored. Environment variables take precedence over it.
 
 ## 1. Split (seconds, CPU)
 
@@ -43,7 +43,7 @@ python integration/make_unified_split.py
   - test 67: 2020-06-16; 2022-04-19, 04-22; num0080-0099
 - **Output:**
   - `diffusion/data_clean/{train,calib,test}/`: symlinks into `$IMAGES_DIR`, read by the `diffusion/` scripts.
-  - `splits_unified.json`: the same lists with absolute paths, read by `train.py` and `train_cond.py` at the repo root. It is rewritten for your machine.
+  - `splits_unified.json`: the same lists with absolute paths, read by `train.py` and `train_cond.py` at the repo root. It is generated here and not tracked by git.
 
 ## 2. Damaged calibration and test sets (seconds, CPU)
 
@@ -191,5 +191,5 @@ The released checkpoints are these files with the optimiser state (and, for EMA 
 | `diffusion_2d.pt` | 253 MB | Diff-2D, EMA weights, step 30000 |
 | `diffusion_25d.pt` | 253 MB | Diff-2.5D, EMA weights, step 30000 |
 | `pconv.pt` | 46 MB | PConv baseline, step 30000 |
-| `unified_scarred_sets.zip` | 22 MB | the exact damaged calibration (132) and test (201) sets, with masks and manifests |
+| `unified_scarred_sets.zip` | 22 MB | the exact damaged calibration (132) and test (201) sets, with masks and manifests. Derived from the SICM images dataset (Ayar et al., Zenodo 24306933) and shared under CC BY-SA 4.0 |
 | `SHA256SUMS` | – | checksums of the files above |

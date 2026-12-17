@@ -1,5 +1,7 @@
 # Diffusion inpainting for "Fill the Gaps" (Microscopy Hackathon 3, challenge 1.2)
 
+**Author:** Ekaterina Sedykh, University of Bern. For references, see [`../README.md`](../README.md#references) and [`../CITATIONS.bib`](../CITATIONS.bib).
+
 > **Part of the combined submission repo.** For the final results, the shared split and the exact commands, see [`../README.md`](../README.md) and [`../REPRODUCE.md`](../REPRODUCE.md).
 > - The final runs use `data_clean/{train,calib,test}`, built from `data/splits.json` by `../integration/make_unified_split.py`, instead of the `prepare_splits.py` copies described below. `prepare_splits.py` now refuses to write into non-empty folders.
 > - Flow-matching models plug into these scripts through `../integration/fillgaps_adapter.py`.
