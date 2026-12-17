@@ -39,6 +39,14 @@
 | Flow-2D | 42.63 | 42.64 | 25.9 % | 0.981 | 0.983 | 0.780 | 0.077 | 0.528 | 0.959 |
 | Flow-2.5D | 43.30 | **43.48** | 21.9 % | **0.987** | **0.993** | 0.796 | 0.073 | 0.524 | 0.957 |
 | Flow-2.5D-rec | 43.05 | 42.98 | 23.4 % | 0.985 | 0.992 | 0.788 | 0.075 | 0.522 | 0.958 |
+| PConv (partial-conv U-Net, authors' baseline) | 39.71 | 40.97 | 73.1 % | 0.964 | 0.977 | 0.707 | 0.083 | – | – |
+
+**PConv baseline.** This is the partial-convolution U-Net of Ayar et al. (2025), re-implemented in `pconv_baseline.py` and retrained on `data_clean/train` with the old run's settings (30k steps, batch 16).
+- It gives one reconstruction and no uncertainty map.
+- It is 1.25 ± 0.22 dB *below* interpolation on average, and below it on 73 % of the images.
+- Flow-2D beats it by 2.92 ± 0.14 dB (97.5 % of the images); Diff-2D by 3.46 ± 0.29 dB.
+- It beats interpolation only on large holes and cuts. In the gap sweep, holes at 50–87.5 % missing give PConv 36.1–33.3 dB, against interpolation 29.4–22.4 and Diff-2D 28.1–26.4. Flow-2.5D stays ahead at 42.6–38.4.
+- Its training loss ended at the same level as the teammate's earlier run (0.05), so the low score is not a training failure.
 
 Paired per-image PSNR differences (± 1 SE, n = 201):
 - **Flow vs Diffusion.**
