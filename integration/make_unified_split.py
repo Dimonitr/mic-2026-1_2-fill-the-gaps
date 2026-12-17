@@ -67,7 +67,10 @@ def main():
             link.symlink_to(src[n])
         print(f"{d}: {len(lst)} links")
 
-    payload = {"strict_date_split": True, "source": str(D / "data/splits.json"),
+    counts = {"train": len(names["train"]), "val": len(names["calib"]), "test": len(names["test"])}
+    payload = {"images_dir": str(images), "seed": s.get("seed"), "strict_date_split": True,
+               "counts": counts,  # train.py prints splits_data["counts"]
+               "source": str(D / "data/splits.json"),
                "note": "train/val/test = diffusion splits.json train/calib/test (unified comparison)",
                "groups": s.get("groups"),
                "splits": {"train": [str(src[n]) for n in names["train"]],

@@ -1,5 +1,12 @@
 {
+  "images_dir": "/gpfs/helios/projects/PerkinElmer/brightfield-to-fluorescence-translation/bf-to-fl-translation-pe/MIC_2026/Images",
+  "seed": 0,
   "strict_date_split": true,
+  "counts": {
+    "train": 457,
+    "val": 66,
+    "test": 67
+  },
   "source": "/gpfs/helios/projects/PerkinElmer/brightfield-to-fluorescence-translation/bf-to-fl-translation-pe/MIC_2026/fillgaps-diffusion_for_Dima/data/splits.json",
   "note": "train/val/test = diffusion splits.json train/calib/test (unified comparison)",
   "groups": {
