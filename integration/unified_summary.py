@@ -51,7 +51,10 @@ def main():
     sys.path.insert(0, str(FG))
     from fillgaps.data import read_image, read_mask
 
-    D = {k: pd.read_csv(FG / f"pred_u/test_{v}/recon/evaluation.csv").set_index("image") for k, v in MODELS.items()}
+    models = dict(MODELS)
+    if (FG / "pred_u/test_pconv/recon/evaluation.csv").exists():  # optional: partial-conv U-Net baseline
+        models["PConv"] = "pconv"
+    D = {k: pd.read_csv(FG / f"pred_u/test_{v}/recon/evaluation.csv").set_index("image") for k, v in models.items()}
     T = pd.DataFrame({k: d.reindex(columns=COLS).mean() for k, d in D.items()}).T
     T.insert(1, "PSNR median", [d.PSNR.median() for d in D.values()])
     T.insert(2, "worse than Interp", [np.nan] + [float(((d.PSNR - D["Interp"].PSNR).dropna() < 0).mean())
@@ -63,7 +66,10 @@ def main():
     P = pd.DataFrame({k: d.PSNR for k, d in D.items()})
     rows = []
     for a_, b_ in (("Flow-2D", "Diff-2D"), ("Flow-2.5D", "Diff-2.5D"), ("Flow-2.5D-rec", "Diff-2.5D"),
-                   ("Flow-2.5D", "Flow-2D"), ("Diff-2.5D", "Diff-2D"), ("Flow-2.5D-rec", "Flow-2.5D")):
+                   ("Flow-2.5D", "Flow-2D"), ("Diff-2.5D", "Diff-2D"), ("Flow-2.5D-rec", "Flow-2.5D"),
+                   ("Flow-2D", "PConv"), ("Diff-2D", "PConv"), ("PConv", "Interp")):
+        if a_ not in P or b_ not in P:
+            continue
         d = (P[a_] - P[b_]).dropna()
         rows.append(dict(pair=f"{a_} − {b_}", mean_dB=d.mean(), se_dB=d.std(ddof=1) / np.sqrt(len(d)),
                          median_dB=d.median(), win_frac=(d > 0).mean(), n=len(d)))

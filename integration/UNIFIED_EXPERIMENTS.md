@@ -326,3 +326,22 @@ python rolling_eval.py --images data_clean/test --starter-kit "$KIT" \
     --chain-len 8 --n-chains 4 --steps 50 --amp --out rolling_u 2>&1 | tee $L/rolling.log
 ```
 If fewer nodes are free, paste blocks 5–7 one after another on one node.
+
+## 10. Partial-convolution U-Net baseline (pconv) on the unified split
+
+The old `MIC_2026/pconv/last.pt` was trained on the stale `data/train`, which contains 54 of the 67 unified test frames, so it must be retrained. The settings below are the same as its `config.json`; only the data folders change. Paste the §9 header first.
+
+```bash
+cd $FG && \
+python pconv_baseline.py train --data data_clean/train --val-data data_clean/calib --out runs_u/pconv --starter-kit "$KIT" \
+    --mask-pool all --k 1-3 --max-coverage 0.6 --size 192 --batch 16 --steps 30000 2>&1 | tee $L/pconv.log && \
+python pconv_baseline.py predict --ckpt runs_u/pconv/last.pt --manifest scarred_u_test/manifest.csv --out pred_u/test_pconv && \
+python "$KIT/evaluate.py" --manifest scarred_u_test/manifest.csv --recon pred_u/test_pconv/recon 2>&1 | tee $L/eval_pconv.log && \
+python gap_sweep.py --images data_clean/test --starter-kit "$KIT" --ckpt runs_u/pconv/last.pt --label PConv --no-interp \
+    --n-frames 16 --steps 50 --amp --out sweep_u 2>&1 | tee $L/sweep_pconv.log && \
+python scan_planning.py --images data_clean/test --starter-kit "$KIT" --ckpt runs_u/pconv/last.pt --label PConv \
+    --strategies regular,random --n-frames 16 --steps 50 --amp --out planning_u 2>&1 | tee $L/planning_pconv.log
+```
+- `pconv` produces no uncertainty map, so there is no calibration step and no `--uncertainty` in `evaluate.py`.
+- `gap_sweep.py` and `scan_planning.py` resume from the existing `results.csv` in `sweep_u/` and `planning_u/`. They add only the PConv rows; the masks are the same, because they are seeded by frame, family and fraction.
+- Then rebuild the tables on the login node: `cd $RF && python integration/unified_summary.py --fg $FG`.
