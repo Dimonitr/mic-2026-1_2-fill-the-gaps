@@ -2,6 +2,8 @@
 
 For: the teammate who is integrating these models with the diffusion results, and their coding agent. Read this before running anything. Read `CLAUDE.md` for the deeper history (sections 6b and 8). This file is the operational summary.
 
+> **Update (Dec 17 evening): use [`integration/UNIFIED_EXPERIMENTS.md`](integration/UNIFIED_EXPERIMENTS.md).** It contains the ready split (`splits_unified.json`, from your `data/splits.json`), an adapter that runs our models inside your `predict.py` / sweeps (`integration/fillgaps_adapter.py`), and the full command list. It also explains why `data/{train,calib,test}` must not be used: those folders are stale copies that do not match `splits.json`, and 54 of the 67 test frames sit in `data/train`.
+
 **Goal of the handoff.**
 - Retrain our three flow-matching models on **your** data splits.
 - Run them through **your** evaluation and visualisation pipeline, so that flow matching and diffusion are compared on identical test frames and masks.
