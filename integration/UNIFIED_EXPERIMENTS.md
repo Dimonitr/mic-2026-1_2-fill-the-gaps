@@ -203,3 +203,126 @@ python rolling_eval.py --images data_clean/test --starter-kit "$KIT" \
 - **Padding.** `downsample_factor = 32`. `max_gap_min = 60`, so context frames are previous frames at most 60 min apart, found by the time stamp in the file name.
 - **CPU check passed.** One slide example, K = 2, 16 steps, clean context 2/2, `cond_clean_c2` (old split, so this frame was in that model's training set): 44.5 dB on the missing pixels.
 - **Adapter args.** `ckpt` (required), `ode_steps`, `solver` (`euler`/`heun`), `amp` (bf16 on CUDA, default true), `ctx_code`, `use_context` (false = run a 2.5D model as 2D), `mc_dropout`.
+
+## 9. Parallel version: one block per B200 node
+
+Paste each block into its own live shell on a GPU node. All nodes see the same GPFS paths.
+- Blocks wait for each other through files (`final.pt`, `manifest.csv`, `calibration*.json`), so they can be pasted at the same time.
+- Logs go to `$FG/logs_u/`.
+- The blocks do not use `set -e`, so an error does not close your shell. Steps are chained with `&&`; when one fails, the steps after it are skipped.
+
+### Common header (paste first on EVERY node)
+```bash
+module load any/python/3.8.3-conda; conda activate hackathon
+set -o pipefail
+MIC=/gpfs/helios/projects/PerkinElmer/brightfield-to-fluorescence-translation/bf-to-fl-translation-pe/MIC_2026
+RF=$MIC/restora_flow_1_2
+FG=$MIC/fillgaps-diffusion_for_Dima
+KIT="$MIC/2026_ML_for_Microscopy/1. Data Analysis & Reconstruction/1.2_Fill the Gaps: Probabilistic Microscopy Inpainting and Scan Prediction/starter_kit"
+A=$RF/integration/fillgaps_adapter.py:FlowCondAdapter
+SPLITS=$RF/splits_unified.json
+L=$FG/logs_u; mkdir -p $L
+waitfor() { for f in "$@"; do echo "waiting for $f"; while [ ! -f "$f" ]; do sleep 60; done; done; }
+flow_eval() {  # $1 = run name under $RF/runs
+  local M=$1 ARGS="{\"ckpt\": \"$RF/runs/$1/checkpoints/best_val_psnr.pt\"}"
+  waitfor $FG/scarred_u_calib/manifest.csv $FG/scarred_u_test/manifest.csv
+  cd $FG && \
+  python predict.py --adapter $A --adapter-args "$ARGS" --manifest scarred_u_calib/manifest.csv --out pred_u/calib_$M --steps 32 --batch 16 && \
+  python calibrate.py --manifest scarred_u_calib/manifest.csv --recon pred_u/calib_$M/recon --std pred_u/calib_$M/std --out $RF/runs/$M/calibration_fillgaps.json && \
+  python predict.py --adapter $A --adapter-args "$ARGS" --manifest scarred_u_test/manifest.csv --out pred_u/test_$M --steps 32 --batch 16 \
+      --calibration $RF/runs/$M/calibration_fillgaps.json --save-samples && \
+  python "$KIT/evaluate.py" --manifest scarred_u_test/manifest.csv --recon pred_u/test_$M/recon --uncertainty pred_u/test_$M/std
+}
+diff_eval() {  # $1 = sicm | sicm25
+  local M=$1
+  waitfor $FG/scarred_u_calib/manifest.csv $FG/scarred_u_test/manifest.csv
+  cd $FG && \
+  python predict.py --ckpt runs_u/$M/last.pt --manifest scarred_u_calib/manifest.csv --out pred_u/calib_$M --batch 16 --amp && \
+  python calibrate.py --manifest scarred_u_calib/manifest.csv --recon pred_u/calib_$M/recon --std pred_u/calib_$M/std --out runs_u/$M/calibration.json && \
+  python predict.py --ckpt runs_u/$M/last.pt --manifest scarred_u_test/manifest.csv --out pred_u/test_$M --batch 16 --amp \
+      --calibration runs_u/$M/calibration.json --save-samples && \
+  python "$KIT/evaluate.py" --manifest scarred_u_test/manifest.csv --recon pred_u/test_$M/recon --uncertainty pred_u/test_$M/std
+}
+```
+
+### Node 1: flow prior → Flow-2.5D-rec → Flow-2.5D (clean) + their evaluations (~2.5 h)
+```bash
+cd $RF && \
+python -u train.py --stack-depth 1 --compile --epochs 600 --splits $SPLITS --out-dir runs/u_prior_2d 2>&1 | tee $L/u_prior_2d.log && \
+python -u train_cond.py --n-ctx 2 --steps 14000 --init-from runs/u_prior_2d/checkpoints/best_val_loss.pt --compile \
+    --splits $SPLITS --out-dir runs/u_cond_c2 2>&1 | tee $L/u_cond_c2.log && \
+python -u train_cond.py --n-ctx 2 --finetune-from runs/u_cond_c2/checkpoints/best_val_psnr.pt \
+    --p-ctx-drop 0.05 --p-ctx-clean 0.95 --p-ctx-fill 0 --val-context clean \
+    --steps 6000 --warmup-steps 200 --lr 5e-5 --compile --splits $SPLITS --out-dir runs/u_cond_clean 2>&1 | tee $L/u_cond_clean.log && \
+flow_eval u_cond_clean 2>&1 | tee $L/eval_u_cond_clean.log && \
+flow_eval u_cond_c2 2>&1 | tee $L/eval_u_cond_c2.log
+```
+
+### Node 2: damaged sets + Diff-2D + interpolation baseline
+```bash
+cd $FG && \
+python "$KIT/scar.py" data_clean/calib scarred_u_calib --mode random --k 1-3 --max-coverage 0.6 --variants 2 --seed 1 && \
+python "$KIT/scar.py" data_clean/test  scarred_u_test  --mode random --k 1-3 --max-coverage 0.6 --variants 3 --seed 2 && \
+python baseline_interp.py --manifest scarred_u_test/manifest.csv --out pred_u/test_interp && \
+python "$KIT/evaluate.py" --manifest scarred_u_test/manifest.csv --recon pred_u/test_interp/recon 2>&1 | tee $L/eval_interp.log
+cd $FG && \
+python train.py --data data_clean/train --val-data data_clean/calib --out runs_u/sicm --starter-kit "$KIT" \
+    --mask-pool all --k 1-3 --max-coverage 0.6 --size 192 --steps 30000 --batch 8 --amp --amp-dtype bf16 2>&1 | tee $L/sicm.log && \
+diff_eval sicm 2>&1 | tee $L/eval_sicm.log
+```
+
+### Node 3: Diff-2.5D
+```bash
+cd $FG && \
+python train.py --data data_clean/train --val-data data_clean/calib --out runs_u/sicm25 --starter-kit "$KIT" \
+    --mask-pool all --k 1-3 --max-coverage 0.6 --size 192 --steps 30000 --batch 8 --amp --amp-dtype bf16 \
+    --context 2 --context-drop 0.2 2>&1 | tee $L/sicm25.log && \
+diff_eval sicm25 2>&1 | tee $L/eval_sicm25.log
+```
+
+### Node 4: Flow-2D (waits for the prior from node 1, ~20 min)
+```bash
+waitfor $RF/runs/u_prior_2d/checkpoints/final.pt && cd $RF && \
+python -u train_cond.py --n-ctx 0 --steps 12000 --init-from runs/u_prior_2d/checkpoints/best_val_loss.pt --compile \
+    --splits $SPLITS --out-dir runs/u_cond_2d 2>&1 | tee $L/u_cond_2d.log && \
+flow_eval u_cond_2d 2>&1 | tee $L/eval_u_cond_2d.log
+```
+
+### Nodes 5–7: run after everything is trained and calibrated (each waits by itself; can be pasted now)
+Common to all three (paste after the header):
+```bash
+F2="{\"ckpt\": \"$RF/runs/u_cond_2d/checkpoints/best_val_psnr.pt\", \"ode_steps\": 32}"
+F25="{\"ckpt\": \"$RF/runs/u_cond_clean/checkpoints/best_val_psnr.pt\", \"ode_steps\": 32}"
+FR="{\"ckpt\": \"$RF/runs/u_cond_c2/checkpoints/best_val_psnr.pt\", \"ode_steps\": 32}"
+CAL=($FG/runs_u/sicm/calibration.json $FG/runs_u/sicm25/calibration.json $RF/runs/u_cond_2d/calibration_fillgaps.json \
+     $RF/runs/u_cond_clean/calibration_fillgaps.json $RF/runs/u_cond_c2/calibration_fillgaps.json)
+MODELS=(--ckpt runs_u/sicm/last.pt --label Diff-2D --ckpt runs_u/sicm25/last.pt --label Diff-2.5D
+        --ckpt "adapter:$A" --label Flow-2D --ckpt "adapter:$A" --label Flow-2.5D
+        --adapter-args "$F2" --adapter-args "$F25"
+        --calibration ${CAL[0]} --calibration ${CAL[1]} --calibration ${CAL[2]} --calibration ${CAL[3]})
+```
+Node 5, gap sweep plus the side-by-side figures:
+```bash
+waitfor "${CAL[@]}" $FG/pred_u/test_sicm/recon/evaluation.csv $FG/pred_u/test_sicm25/recon/evaluation.csv \
+        $FG/pred_u/test_u_cond_2d/recon/evaluation.csv $FG/pred_u/test_u_cond_clean/recon/evaluation.csv && cd $FG && \
+python visualize.py --manifest scarred_u_test/manifest.csv --starter-kit "$KIT" --out figures_u --n 30 \
+    --pred pred_u/test_sicm --label Diff-2D --pred pred_u/test_sicm25 --label Diff-2.5D \
+    --pred pred_u/test_u_cond_2d --label Flow-2D --pred pred_u/test_u_cond_clean --label Flow-2.5D 2>&1 | tee $L/visualize.log && \
+python gap_sweep.py --images data_clean/test --starter-kit "$KIT" "${MODELS[@]}" --n-frames 16 --steps 50 --amp --out sweep_u 2>&1 | tee $L/sweep.log
+```
+Node 6, scan planning:
+```bash
+waitfor "${CAL[@]}" && cd $FG && \
+python scan_planning.py --images data_clean/test --starter-kit "$KIT" "${MODELS[@]}" --n-frames 16 --steps 50 --amp --out planning_u 2>&1 | tee $L/planning.log
+```
+Node 7, recursive (rolling) evaluation:
+```bash
+waitfor "${CAL[@]}" && cd $FG && \
+python rolling_eval.py --images data_clean/test --starter-kit "$KIT" \
+    --ckpt runs_u/sicm25/last.pt --label Diff-2.5D --ckpt "adapter:$A" --label Flow-2.5D-rec \
+    --ckpt "adapter:$A" --label Flow-2.5D --ckpt runs_u/sicm/last.pt --label Diff-2D \
+    --adapter-args "$FR" --adapter-args "$F25" \
+    --calibration ${CAL[1]} --calibration ${CAL[4]} --calibration ${CAL[3]} --calibration ${CAL[0]} \
+    --chain-len 8 --n-chains 4 --steps 50 --amp --out rolling_u 2>&1 | tee $L/rolling.log
+```
+If fewer nodes are free, paste blocks 5–7 one after another on one node.
