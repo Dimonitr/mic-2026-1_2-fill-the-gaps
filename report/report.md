@@ -63,8 +63,8 @@ Paired per-image PSNR differences (± 1 SE, n = 201):
    - Above 45 % missing, the two 2.5D models are equal (42.8 dB).
 2. **Single-frame diffusion has rare but large failures.** Diff-2D is below interpolation on 7.5 % of the images, every time on a large cut, by up to 15 dB. This is why its SSIM (0.972) is below interpolation's (0.976). The failures are visible in its std map (Figure U2). Previous frames fix most of them; the remaining cuts go to Diff-2.5D 36.8 dB vs Flow-2.5D 39.5 dB.
 3. **Flow is often slightly below interpolation on easy images, diffusion rarely.** Flow is below interpolation on 22–26 % of the images, nearly all with little damage where everyone scores above 45 dB; diffusion on 3.5–7.5 %.
-   - Candidate causes: bf16 autocast in the UNet and only 32 Euler steps limit precision at high PSNR.
-   - A 5-minute GPU ablation with `"amp": false` and 64 steps would test this. It has not been run.
+   - Ruled out: numerical precision. Re-running Flow-2.5D in fp32 with 64 Euler steps (instead of bf16 and 32) did not help: −0.14 ± 0.01 dB overall, and 46.5 vs 46.8 dB at ≤ 10 % missing.
+   - So the gap comes from the model, not the sampler. One untested explanation: the flow models were trained on masks covering 2–92 % of the image, while diffusion was trained on at most 60 %, the same range as the test set. Diffusion therefore spent its whole training budget on the test-like range.
 4. **Calibration.**
    - With a single multiplier fitted on calib, flow over-covers on test (cov90 0.96) and diffusion under-covers (0.87).
    - Raw flow samples are closer to calibrated: calib cov90 before scaling 0.79 vs 0.64 for diffusion.
