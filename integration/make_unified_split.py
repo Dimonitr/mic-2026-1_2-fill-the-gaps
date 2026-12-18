@@ -5,7 +5,7 @@ Only the json lists are used (an earlier copy of the split folders had gone stal
 
   1. diffusion/data_clean/{train,calib,test}/     symlinks named exactly as in splits.json
                                                   (input for the diffusion train.py / scar.py / sweeps)
-  2. restora_flow_1_2/splits_unified.json         our format: strict_date_split=true, absolute paths
+  2. <repo>/splits_unified.json                   our format: strict_date_split=true, absolute paths
                                                   to MIC_2026/Images, val = calib (for train_cond.py etc.)
 
     python integration/make_unified_split.py            # uses diffusion/data/splits.json and $IMAGES_DIR

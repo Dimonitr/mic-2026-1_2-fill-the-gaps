@@ -1,4 +1,4 @@
-"""Conditional U-Net for diffusion inpainting (Palette / guided-diffusion style, grayscale).
+"""Conditional U-Net for diffusion inpainting (DDPM-style U-Net, grayscale).
 
 Input channels: [noisy image x_t, masked measurement, mask]  -> 3 channels
 Output: predicted noise (epsilon), 1 channel.

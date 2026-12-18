@@ -1,8 +1,9 @@
-"""Gaussian diffusion for inpainting, Palette style.
+"""Gaussian diffusion (DDPM) for inpainting.
 
 Training: the clean image is noised only inside the gaps; measured pixels are given to the
 network clean, and the loss is computed on the gaps only.
-Sampling: DDIM (eta=1 by default, which is stochastic like DDPM), with the measured pixels put
+Sampling: stochastic DDPM sampling on a strided subset of the timesteps (eta=1 by default;
+eta=0 gives the deterministic DDIM-form update), with the measured pixels put
 back after every step, so the result always agrees exactly with the measurement.
 
 Conventions: tensors are (B, 1, H, W); mask = 1 where a pixel is MISSING, 0 where it was measured.

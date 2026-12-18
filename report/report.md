@@ -19,7 +19,7 @@ Contributors: Ekaterina Sedykh (University of Bern), diffusion model, PConv base
 - **Variants:** Flow-2D has no context. Flow-2.5D-rec is trained on a mix of no, clean and damaged-then-filled history, so it can run recursively on its own reconstructions. Flow-2.5D is Flow-2.5D-rec fine-tuned on clean history.
 - **Inference:** K = 16 samples with 32 Euler steps. The reconstruction is the sample mean; the uncertainty is the sample std times one multiplier fitted on the calibration split.
 
-**Diffusion (`diffusion/`).** A Palette-style [Saharia et al. 2022] conditional DDPM [Ho et al. 2020]: 63 M parameters, 1000 training steps, 50 DDIM sampling steps [Song et al. 2021]. It uses the same normalisation and the same calibration procedure. The 2.5D version takes the two previous frames, found by the time stamp in the file name.
+**Diffusion (`diffusion/`).** A conditional DDPM [Ho et al. 2020]: 63 M parameters, 1000 diffusion steps in training, 50 strided stochastic sampling steps at inference. It uses the same normalisation and the same calibration procedure. The 2.5D version takes the two previous frames, found by the time stamp in the file name.
 
 **Baselines.**
 - **Interpolation:** linear, down each column.
@@ -40,7 +40,7 @@ Contributors: Ekaterina Sedykh (University of Bern), diffusion model, PConv base
 
   | Model | What it is | Training |
   |---|---|---|
-  | Diff-2D | Palette-style DDPM, single frame | 30k steps; masks cover at most 60 % |
+  | Diff-2D | conditional DDPM, single frame | 30k steps; masks cover at most 60 % |
   | Diff-2.5D | same, with clean previous frames t-1 and t-2 | 30k steps; masks cover at most 60 % |
   | Flow-2D | our mask-conditional flow matching | 12k steps |
   | Flow-2.5D | our model with clean history | 6k-step fine-tune of Flow-2.5D-rec |
@@ -49,7 +49,7 @@ Contributors: Ekaterina Sedykh (University of Bern), diffusion model, PConv base
 
 - **Inference.**
   - K = 16 samples per image.
-  - Diffusion: 50 DDIM steps.
+  - Diffusion: 50 sampling steps.
   - Flow: 32 Euler steps, run through `integration/fillgaps_adapter.py`.
   - Each model gets one std multiplier, fitted on the calib split (132 damaged images). Diff ×2.17 / ×2.04; Flow ×1.57 / ×1.72 (clean) / ×1.64 (rec).
 - **Test set.** 201 damaged images: `scar.py --mode random --k 1-3 --max-coverage 0.6 --variants 3 --seed 2`.

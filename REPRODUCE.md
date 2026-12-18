@@ -13,7 +13,7 @@ All commands are plain shell. Run them from the repository root unless a step sa
 - The challenge `starter_kit/`, which provides `scar.py` and `evaluate.py`.
 
 ```bash
-git clone https://github.com/Dimonitr/restora_flow_1_2.git && cd restora_flow_1_2
+git clone https://github.com/Dimonitr/mic-2026-1_2-fill-the-gaps.git && cd mic-2026-1_2-fill-the-gaps
 RF=$PWD; FG=$RF/diffusion
 
 # UNet definition used by the flow-matching models (public; only torch + numpy are needed from it)
@@ -49,7 +49,9 @@ python integration/make_unified_split.py
 
 The exact sets used for the report are a release asset:
 ```bash
-cd $FG && unzip -o /path/to/unified_scarred_sets.zip    # -> scarred_u_calib/ (132 images), scarred_u_test/ (201 images)
+cd $FG
+curl -L -O https://github.com/Dimonitr/mic-2026-1_2-fill-the-gaps/releases/download/v1.0/unified_scarred_sets.zip
+unzip -o unified_scarred_sets.zip    # -> scarred_u_calib/ (132 images), scarred_u_test/ (201 images)
 ```
 Or regenerate them with the starter kit:
 ```bash
@@ -63,13 +65,17 @@ Each set has 1–3 combined `scar.py` damage types per image, covering at most 6
 
 Download the release assets into `weights/`: `flow_2d.pt`, `flow_25d_clean.pt`, `flow_25d_rec.pt`, `diffusion_2d.pt`, `diffusion_25d.pt` and `pconv.pt`. The fitted std multipliers are already in `weights/calibration/`. For example:
 ```bash
-gh release download v1.0 --repo Dimonitr/restora_flow_1_2 --dir $W --pattern '*.pt'
+gh release download v1.0 --repo Dimonitr/mic-2026-1_2-fill-the-gaps --dir $W --pattern '*.pt'
+# or, without the GitHub CLI:
+for f in flow_2d flow_25d_clean flow_25d_rec diffusion_2d diffusion_25d pconv; do
+  curl -L -o $W/$f.pt https://github.com/Dimonitr/mic-2026-1_2-fill-the-gaps/releases/download/v1.0/$f.pt
+done
 ```
 
 ### 3a. Main table (201 test images)
 ```bash
 cd $FG
-# diffusion: 16 samples x 50 DDIM steps
+# diffusion: 16 samples x 50 sampling steps
 for M in diffusion_2d diffusion_25d; do
   python predict.py --ckpt $W/$M.pt --manifest scarred_u_test/manifest.csv --out pred_u/test_$M \
       --batch 16 --amp --calibration $C/$M.json --save-samples

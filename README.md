@@ -6,7 +6,7 @@ We fill missing scan lines, holes, cuts and dust in scanning ion-conductance mic
 
 Two generative model families are compared on one split, with one damaged test set and one scoring pipeline:
 - **Mask-conditional flow matching** (this repo's root): 31 M parameters, native resolution, 32 Euler steps per sample.
-- **Conditional diffusion** (`diffusion/`): a Palette-style DDPM, 63 M parameters, 50 DDIM steps per sample.
+- **Conditional diffusion** (`diffusion/`): a conditional DDPM, 63 M parameters, 50 sampling steps per sample.
 
 Each family has a single-frame (**2D**) version and a version that also sees the two previous frames of the time series (**2.5D**). The baselines are column-wise linear interpolation and the partial-convolution U-Net of Ayar et al. (2025).
 
@@ -85,9 +85,7 @@ BibTeX for all entries: [`CITATIONS.bib`](CITATIONS.bib).
 - A. Tong, K. Fatras, N. Malkin, G. Huguet, Y. Zhang, J. Rector-Brooks, G. Wolf, Y. Bengio. *Improving and generalizing flow-based generative models with minibatch optimal transport.* TMLR 2024. Minibatch OT pairing for the warm-start prior.
 
 **Diffusion**
-- J. Ho, A. Jain, P. Abbeel. *Denoising Diffusion Probabilistic Models.* NeurIPS 2020.
-- J. Song, C. Meng, S. Ermon. *Denoising Diffusion Implicit Models.* ICLR 2021. DDIM sampling.
-- C. Saharia, W. Chan, H. Chang, C. Lee, J. Ho, T. Salimans, D. Fleet, M. Norouzi. *Palette: Image-to-Image Diffusion Models.* SIGGRAPH 2022. Our diffusion model re-implements its conditioning scheme; no Palette code is used.
+- J. Ho, A. Jain, P. Abbeel. *Denoising Diffusion Probabilistic Models.* NeurIPS 2020. The diffusion model, its training and its (strided) sampler.
 
 **Networks and baselines**
 - P. Dhariwal, A. Nichol. *Diffusion Models Beat GANs on Image Synthesis.* NeurIPS 2021. Code: https://github.com/openai/guided-diffusion. The Restora-Flow UNet derives from it, via med-ddpm.

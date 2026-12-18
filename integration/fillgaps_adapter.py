@@ -4,8 +4,8 @@ Interface: fillgaps-diffusion/fillgaps/adapters.py. Their pipeline does the data
 model (splits, scar.py masks, normalisation, padding, mean/std over samples, calibration, scoring);
 this class only turns noise into one sample per batch element.
 
-    python predict.py --adapter /abs/restora_flow_1_2/integration/fillgaps_adapter.py:FlowCondAdapter \
-        --adapter-args '{"ckpt": "/abs/restora_flow_1_2/weights/flow_2d.pt"}' \
+    python predict.py --adapter /path/to/mic-2026-1_2-fill-the-gaps/integration/fillgaps_adapter.py:FlowCondAdapter \
+        --adapter-args '{"ckpt": "/path/to/mic-2026-1_2-fill-the-gaps/weights/flow_2d.pt"}' \
         --manifest scarred_test/manifest.csv --out pred_flow2d --n-samples 16 --steps 32 --batch 16
 
 Translation between the two conventions (checked against cond_infer.run_items):

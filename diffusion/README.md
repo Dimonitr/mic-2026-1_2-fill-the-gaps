@@ -11,10 +11,9 @@ the challenge) with a **diffusion model**, and says **how sure it is** about eve
 It plugs straight into the organisers' starter kit: masks come from `scar.py`, and the outputs are
 in the exact format `evaluate.py` scores.
 
-It is a small, self-contained PyTorch re-implementation of the idea behind
-[Palette](https://github.com/Janspiry/Palette-Image-to-Image-Diffusion-Models) (image-to-image
-diffusion), cut down to what this challenge needs: grayscale, any image size, masks from the
-starter kit, and uncertainty maps.
+It is a small, self-contained PyTorch implementation of a conditional denoising diffusion
+probabilistic model (DDPM; Ho et al., NeurIPS 2020), cut down to what this challenge needs:
+grayscale, any image size, masks from the starter kit, and uncertainty maps.
 
 ---
 
@@ -326,14 +325,15 @@ the environment lines for your cluster, then `sbatch slurm_train.sh`.
 - **Normalisation**: each image is scaled so that the 0.5 and 99.5 percentiles of its *measured*
   pixels map to -1 and 1. Outputs are scaled back to the original units, so `recon/` and `std/`
   are in the same units as the input (e.g. µm of height).
-- **Network**: a U-Net (the same kind of network as Palette and guided-diffusion): residual blocks,
+- **Network**: a DDPM-style U-Net: residual blocks,
   timestep conditioning, self-attention at the coarsest level, about 63 M parameters at
   `--base 64` (16 M at `--base 32`). Input = [noisy image, measured image with zeros in the gaps,
   mask]. Output = the predicted noise.
-- **Training** (as in Palette): only the gaps are noised; the measured pixels are given clean; the
+- **Training**: only the gaps are noised; the measured pixels are given clean; the
   loss is computed on the gaps only. Cosine noise schedule with 1000 steps; AdamW; weights are
   averaged (EMA) for sampling.
-- **Sampling**: DDIM with `eta = 1` (stochastic), 50 steps by default. After every step the
+- **Sampling**: stochastic ancestral (DDPM) sampling on 50 evenly strided steps of the 1000 by default
+  (`--eta 1`). After every step the
   measured pixels are reset to the measurement.
 - **Any image size**: the network is convolutional, and `predict.py` pads images to a multiple of
   8, so images do not have to be 256 x 256. Training uses random crops (`--size`, 256 by default).
